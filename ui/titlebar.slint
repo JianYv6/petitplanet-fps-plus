@@ -1,0 +1,237 @@
+import { Palette } from "std-widgets.slint";
+
+export global WindowControls {
+    callback minimize();
+    callback maximize();
+    callback close();
+    callback drag();
+    callback double-click();
+
+    in-out property <bool> maximized: false;
+
+    // 暴露尺寸配置给 Rust 消息判定
+    // Expose size config for Rust hit-test calculation
+    in-out property <bool> show-minimize: true;
+    in-out property <bool> show-maximize: true;
+    in-out property <bool> show-close: true;
+    // 整体 UI 缩放（高分屏补偿），命中测试按它换算
+    in-out property <float> ui-scale: 1;
+    in-out property <length> titlebar-height: 44px;
+    in-out property <length> close-width: 44px;
+    in-out property <length> maximize-width: 44px;
+    in-out property <length> minimize-width: 44px;
+
+    // 由 Win32 WM_ACTIVATE 消息驱动的窗口激活状态
+    // Window active state driven by Win32 WM_ACTIVATE message
+    in-out property <bool> is-active: true;
+
+    // 由 Win32 非客户区消息驱动的三个按钮悬停状态
+    // Button hover states driven by Win32 non-client area messages
+    in-out property <bool> min-hover: false;
+    in-out property <bool> max-hover: false;
+    in-out property <bool> close-hover: false;
+
+    // 由 Win32 WM_NCLBUTTONDOWN/UP 驱动的三个按钮按下状态
+    // Button pressed states driven by Win32 WM_NCLBUTTONDOWN/UP messages
+    in-out property <bool> min-pressed: false;
+    in-out property <bool> max-pressed: false;
+    in-out property <bool> close-pressed: false;
+}
+
+export component Titlebar inherits Rectangle {
+    in property <string> title: "Application";
+    in property <image> icon;
+
+    // 激活时：深色纯白 / 浅色深黑；失焦时：40% 透明度（与 Win11 非活动标题栏一致）
+    // Active: dark=white / light=near-black; Inactive: 40% opacity (matches Win11 inactive titlebar)
+    private property <color> foreground-color:
+        WindowControls.is-active
+            ? (Palette.color-scheme == ColorScheme.dark ? #ffffff : #191919)
+            : (Palette.color-scheme == ColorScheme.dark ? #ffffff66 : #00000066);
+    // Hover：深色 10% 纯白遮罩 / 浅色 6% 纯黑遮罩
+    private property <color> btn-hover-bg: Palette.color-scheme == ColorScheme.dark ? #ffffff1a : #0000000f;
+    // Pressed：按压变浅（使用 SubtleFillColorTertiary 规范）
+    // 深色 5% 纯白遮罩（比 hover 弱）/ 浅色 3% 纯黑遮罩（比 hover 浅）
+    private property <color> btn-pressed-bg: Palette.color-scheme == ColorScheme.dark ? #ffffff0d : #00000008;
+
+    height: WindowControls.titlebar-height;
+    background: transparent;
+
+    private property <bool> has-icon: root.icon.width > 0 && root.icon.height > 0;
+
+    HorizontalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        drag-area := TouchArea {
+            horizontal-stretch: 1;
+            moved => {
+                if (self.pressed) {
+                    WindowControls.drag();
+                }
+            }
+
+            double-clicked => {
+                WindowControls.double-click();
+            }
+
+            // 图标与标题改为绝对定位：交叉轴居中在布局里不稳定，直接算像素更可控
+            // Icon and title absolutely positioned: cross-axis centering in layouts
+            // proved unreliable on this backend, explicit pixels are deterministic.
+            // 图标按鱼身实际比例（约 2.2:1）给框：高度 22px 就是鱼的高度，
+            // 之前用 26×26 方框去装扁平鱼身，鱼只有 10px 高，才显得小。
+            if has-icon: Image {
+                x: 12px;
+                y: (parent.height - self.height) / 2;
+                width: 52px;
+                height: 22px;
+                source: root.icon;
+                image-fit: contain;
+            }
+
+            Text {
+                x: has-icon ? 72px : 12px;
+                y: 0;
+                width: parent.width - (has-icon ? 80px : 20px);
+                height: parent.height;
+                text: root.title;
+                font-family: "MiSans Demibold";
+                font-size: 14px;
+                color: root.foreground-color;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // 最小化按钮
+        // Minimize button
+        if WindowControls.show-minimize: minimize-btn := Rectangle {
+            width: WindowControls.minimize-width;
+            // 三阶优先级：Pressed > Hover > 透明
+            // Three-tier priority: Pressed > Hover > Transparent
+            background: WindowControls.min-pressed ? root.btn-pressed-bg :
+                        WindowControls.min-hover ? root.btn-hover-bg : transparent;
+            animate background { duration: 60ms; }
+
+            Rectangle {
+                width: 10px;
+                // 1px 逻辑像素：100% = 1px，175% = 1.75px，与 Windows 原生字形缩放规律一致
+                // 1px logical pixel: 100% = 1px, 175% = 1.75px, consistent with Windows native glyph scaling
+                height: 1px;
+                background: root.foreground-color;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+
+        // 最大化 / 还原按钮
+        if WindowControls.show-maximize: maximize-btn := Rectangle {
+            width: WindowControls.maximize-width;
+            // 三阶优先级：Pressed > Hover > 透明
+            // Three-tier priority: Pressed > Hover > Transparent
+            background: WindowControls.max-pressed ? root.btn-pressed-bg :
+                        WindowControls.max-hover ? root.btn-hover-bg : transparent;
+            animate background { duration: 60ms; }
+
+            // 未最大化：圆角矩形（用 Path 绘制，与还原图标同一渲染流水线）
+            // Rectangle 的 border 和 Path 的 stroke 在高 DPI 下抗锯齿算法不同，
+            // Path 贝塞尔曲线更接近原生字形渲染效果
+            if !WindowControls.maximized: Path {
+                width: 10px;
+                height: 10px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                stroke: root.foreground-color;
+                stroke-width: 1px;
+
+                // 圆角矩形，圆角半径 1.5px（与还原图标前框一致）
+                MoveTo { x: 1.5; y: 0; }
+                LineTo { x: 8.5; y: 0; }
+                QuadraticTo { control-x: 10; control-y: 0; x: 10; y: 1.5; }
+                LineTo { x: 10; y: 8.5; }
+                QuadraticTo { control-x: 10; control-y: 10; x: 8.5; y: 10; }
+                LineTo { x: 1.5; y: 10; }
+                QuadraticTo { control-x: 0; control-y: 10; x: 0; y: 8.5; }
+                LineTo { x: 0; y: 1.5; }
+                QuadraticTo { control-x: 0; control-y: 0; x: 1.5; y: 0; }
+            }
+
+            // 已最大化（还原）：标准 Windows 双框
+            // 前框（8×8 圆角矩形）+ 后框（L 型折线，仅画顶边和右边）
+            if WindowControls.maximized: Path {
+                width: 10px;
+                height: 10px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                stroke: root.foreground-color;
+                // 1px 逻辑像素：100% = 1px，175% = 1.75px（原 1.2px = 2.1px 过粗有毛边）
+                stroke-width: 1px;
+
+                // --- 1. 前方圆角主框：(0,2)→(8,10)，圆角半径 1.5 ---
+                MoveTo { x: 1.5; y: 2; }
+                LineTo { x: 6.5; y: 2; }
+                QuadraticTo { control-x: 8; control-y: 2; x: 8; y: 3.5; }
+                LineTo { x: 8; y: 8.5; }
+                QuadraticTo { control-x: 8; control-y: 10; x: 6.5; y: 10; }
+                LineTo { x: 1.5; y: 10; }
+                QuadraticTo { control-x: 0; control-y: 10; x: 0; y: 8.5; }
+                LineTo { x: 0; y: 3.5; }
+                QuadraticTo { control-x: 0; control-y: 2; x: 1.5; y: 2; }
+
+                // --- 2. 后方 L 型折线：(2,0)→(10,0) 顶边 + (10,0)→(10,7.5) 右边 ---
+                // 与前框同为 1.5px 圆角，视觉上两框完全对称
+                // x: 2.5 = 左端让出半个 stroke 宽度，避免与前框左边重叠
+                MoveTo { x: 2.5; y: 0; }
+                LineTo { x: 8.5; y: 0; }
+                QuadraticTo { control-x: 10; control-y: 0; x: 10; y: 1.5; }
+                LineTo { x: 10; y: 7.5; }
+            }
+        }
+
+        // 关闭按钮
+        // Close button
+        if WindowControls.show-close: close-btn := Rectangle {
+            width: WindowControls.close-width;
+            // 关闭按钮三阶：Pressed 降低红底浓度 / Hover 用 Win11 标准警示红 / 默认透明
+            // 失焦时仍保留红色 hover 效果，与 Win11 原生标题栏关闭按钮行为一致
+            // Close button: Pressed dims red / Hover shows Win11 red / Default transparent
+            // Inactive state still keeps red hover, matching Win11 native close button behavior
+            background: WindowControls.close-pressed ? #c42b1cc8 :
+                        WindowControls.close-hover ? #c42b1c : transparent;
+            animate background { duration: 60ms; }
+
+            Path {
+                width: 10px;
+                height: 10px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                // 悬停/按下时显示白色（不论是否激活）；其余情况使用 foreground-color（失焦时已变淡）
+                // White when hover/pressed (regardless of active state); otherwise use foreground-color (dimmed when inactive)
+                stroke: (WindowControls.close-hover || WindowControls.close-pressed)
+                    ? #ffffff : root.foreground-color;
+                stroke-width: 1px;
+                animate stroke { duration: 60ms; }
+
+                MoveTo {
+                    x: 0;
+                    y: 0;
+                }
+
+                LineTo {
+                    x: 1;
+                    y: 1;
+                }
+
+                MoveTo {
+                    x: 1;
+                    y: 0;
+                }
+
+                LineTo {
+                    x: 0;
+                    y: 1;
+                }
+            }
+        }
+    }
+}

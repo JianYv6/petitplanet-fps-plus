@@ -1,0 +1,84 @@
+# PetitPlanet FPS+
+
+星布谷地（Petit Planet）帧率解锁器 · Rust + Slint · 单文件 · Win11 亚克力毛玻璃界面
+
+![icon](assets/icon_1024.png)
+
+> ⚠️ **使用前必读 [DISCLAIMER.md](DISCLAIMER.md)**：本工具通过读写游戏进程内存工作，
+> 违反游戏用户协议，存在封号风险，仅供学习研究，后果自负。
+
+## 功能
+
+- 自动检测游戏进程，连接后一键解锁帧率上限
+- 预设 60 / 120 / 144 / 165 / 240，滑条微调，自定义 5–1000 任意值
+- 已知偏移 + 特征码双重定位，游戏小版本更新后仍可自动找到目标
+- 写入护栏：目标地址值越界立即暂停并重新定位，绝不盲写
+- Win11 系统级亚克力背景、圆角、明暗模式跟随、内嵌 MiSans 字体
+- 最小化到托盘，游戏退出自动等待、重开自动重连
+- 单个 exe，无运行库依赖，双击即用（自动请求管理员权限）
+
+## 原理
+
+游戏基于 Unity，帧率上限即 `Application.targetFrameRate`，对应
+`UnityPlayer.dll` 数据段中的一个 int32 全局变量。本工具：
+
+1. 通过 Toolhelp 快照找到 `PetitPlanet.exe` 并确认加载了 `UnityPlayer.dll`；
+2. 优先尝试已知 RVA `0x1E01E60`（读值须落在 20–1000）；
+3. 失效时扫描引擎为 getter/setter 生成的特征码：
+
+   ```text
+   8B 05 ?? ?? ?? ??   mov eax, [rip+disp]   ; getter
+   C3                  ret
+   CC × 9              对齐填充
+   89 0D ?? ?? ?? ??   mov [rip+disp], ecx   ; setter
+   C3                  ret
+   ```
+
+   由 RIP 相对位移反算变量地址；
+4. 每 500ms 校验一次护栏，发现被游戏写回（切场景、进地图、结算）就补写目标值。
+
+不注入 DLL、不挂钩子、不改任何游戏文件与注册表。
+
+## 构建
+
+需要 Rust MSVC 工具链（UI 用 Skia 渲染器，**不支持 mingw 目标**——
+OpenGL/软件渲染无法让 DWM 系统亚克力生效，见下）：
+
+```bash
+cargo build --release
+# 产物: target/release/petitplanet-fps-plus.exe
+```
+
+Linux 交叉编译（cargo-xwin，自动拉取 Windows SDK/CRT 与预编译 Skia）：
+
+```bash
+cargo install cargo-xwin
+rustup target add x86_64-pc-windows-msvc
+cargo xwin build --release --target x86_64-pc-windows-msvc
+```
+
+单元测试（定位器纯逻辑，跨平台可跑）：
+
+```bash
+cargo test
+```
+
+## 偏移失效怎么办
+
+游戏大更新后若提示"护栏暂停"且无法重定位，说明引擎代码形状变了。
+用调试器在 `UnityPlayer.dll` 中重新搜索上述 getter/setter 字节序列，
+找到新的 RVA 后修改 `src/engine/locate.rs` 中的 `KNOWN_RVA` 重新编译，
+或直接提 Issue 附上新版本号。
+
+## 字体
+
+内嵌 [MiSans](https://hyperos.mi.com/font/)（小米官方免费商用字体）子集，
+仅包含界面用字，详见 [NOTICE-MiSans.md](NOTICE-MiSans.md)。
+
+## License
+
+MIT — 见 [LICENSE](LICENSE)。图标素材来自游戏内截图，版权归米哈游所有，
+本项目仅作非商业学习用途。
+
+窗口圆角与 Mica 相关实现参考 MIT 模板
+[slint-windows-mica-template](https://github.com/Secrtect/slint-windows-mica-template)。

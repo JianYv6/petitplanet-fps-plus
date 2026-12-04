@@ -1,0 +1,457 @@
+import { Slider, Palette } from "std-widgets.slint";
+// 编译期内嵌并注册字体（MiSans 子集）
+import "../assets/MiSans-Medium.subset.ttf";
+import "../assets/MiSans-Demibold.subset.ttf";
+import { Titlebar, WindowControls } from "titlebar.slint";
+
+export { WindowControls }
+
+export global Theme {
+    in property <bool> dark;
+
+    // 底色：不透明，流光在其上叠加
+    out property <color> base: dark ? #12161D : #F7F9FD;
+    // 常驻底色渐变：即使光团全部漂到画外，窗口也保持左粉右蓝的构图
+    out property <brush> base-gradient: dark
+        ? @linear-gradient(90deg, #2A2130 0%, #1F2230 46%, #1A2740 100%)
+        : @linear-gradient(90deg, #FFD2E4 0%, #FFF2F8 30%, #FFFFFF 50%, #F0F7FF 70%, #CBE1FF 100%);
+    out property <color> text: dark ? #F2F5F9 : #14181D;
+    out property <color> text-sub: dark ? #B4BDC9 : #47505C;
+    out property <color> text-weak: dark ? #8791A0 : #67707C;
+    out property <color> accent: dark ? #4C93FF : #1A6CF0;
+    out property <color> ok: #2FB37A;
+    out property <color> warn: #E0A030;
+    out property <color> danger: #E05A5A;
+
+    // 磨砂白：卡片与未选中按钮，透出下方的流光
+    out property <color> veil: dark ? rgba(20, 24, 32, 0.30) : rgba(255, 255, 255, 0.16);
+    out property <color> card: dark ? rgba(30, 36, 48, 0.58) : rgba(255, 255, 255, 0.56);
+    out property <color> card-border: dark ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.90);
+    out property <color> glass: dark ? rgba(255, 255, 255, 0.09) : rgba(255, 255, 255, 0.46);
+    out property <color> accent-glass: dark ? rgba(76, 147, 255, 0.72) : rgba(26, 108, 240, 0.92);
+    out property <color> hover: dark ? rgba(255, 255, 255, 0.10) : rgba(20, 24, 29, 0.06);
+    out property <color> divider: dark ? rgba(255, 255, 255, 0.10) : rgba(20, 24, 29, 0.08);
+
+    // 流动彩光：粉在左、蓝在右、白色压中间（贴近小米「我的设备」那种柔光）
+    out property <color> glow-pink: dark ? rgba(255, 130, 180, 0.26) : rgba(255, 168, 205, 0.90);
+    out property <color> glow-blue: dark ? rgba(96, 156, 255, 0.30) : rgba(150, 196, 255, 0.92);
+    out property <color> glow-white: dark ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.52);
+}
+
+// 一团柔光：中心归一化坐标 + 尺寸呼吸，径向渐变到全透明
+component Glow inherits Rectangle {
+    in property <float> cx: 0.5;
+    in property <float> cy: 0.5;
+    in property <length> size: 760px;
+    in property <color> tint;
+    in property <color> fade;
+    width: self.size;
+    height: self.size;
+    x: self.cx * 900px - self.size / 2;
+    y: self.cy * 560px - self.size / 2;
+    background: @radial-gradient(circle, self.tint 0%, self.fade 64%);
+}
+
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+    height: 36px;
+    border-radius: 18px;
+    background: selected ? Theme.accent : (ta.has-hover ? Theme.hover : Theme.glass);
+    border-width: 1px;
+    border-color: selected ? transparent : Theme.card-border;
+    animate background { duration: 140ms; easing: ease-out; }
+    Text {
+        text: label;
+        font-size: 13px;
+        color: selected ? white : Theme.text-sub;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component AppWindow inherits Window {
+    title: "PetitPlanet FPS+";
+    // 这里刻意不设 icon：Slint 一旦给了图标就会调 WM_SETICON，把一张位图塞给任务栏，
+    // Windows 只能按一个尺寸缩放，任务栏上就糊成一条小鱼。
+    // 留空则任务栏/Alt-Tab 直接读 exe 内嵌的 icon.ico，由系统挑当前 DPI 对应的帧（16/20/24/32/40…）。
+    default-font-family: "MiSans Medium";
+    default-font-size: 13px;
+    no-frame: true;
+
+    // 窗口整体不透明：流光底自己绘制，不依赖系统亚克力
+    in-out property <bool> is-backdrop-active: false;
+    background: Theme.base;
+
+    // 高分屏补偿：整套界面按此系数整体放大
+    in-out property <float> ui-scale: 1;
+    preferred-width: 900px * root.ui-scale;
+    preferred-height: 560px * root.ui-scale;
+    min-width: 900px * root.ui-scale;
+    min-height: 560px * root.ui-scale;
+    max-width: 900px * root.ui-scale;
+    max-height: 560px * root.ui-scale;
+
+    in property <int> state;          // 0 等待 1 已连接 2 解锁中 3 护栏
+    in property <int> pid;
+    in property <string> method;
+    in property <int> mem-value;
+    in property <int> writes;
+    in property <string> note;
+    in property <int> target: 120;
+    in property <bool> running;
+    in property <bool> pulse;
+    in-out property <string> custom-text;
+
+    // 流动彩光的位置、呼吸缩放与强度（0..1，由 Rust 侧按时间驱动）
+    in property <float> g1x: 0.3;
+    in property <float> g1y: 0.2;
+    in property <float> g1a: 1;
+    in property <float> g1s: 1;
+    in property <float> g2x: 0.75;
+    in property <float> g2y: 0.8;
+    in property <float> g2a: 1;
+    in property <float> g2s: 1;
+    in property <float> g3x: 0.5;
+    in property <float> g3y: 0.45;
+    in property <float> g3a: 1;
+    in property <float> g3s: 1;
+    // 色相由 Rust 按光团当前横坐标实时插值：左粉 → 淡紫 → 右蓝
+    in property <color> g1t: rgba(255, 166, 205, 0.92);
+    in property <color> g2t: rgba(236, 196, 246, 0.92);
+    in property <color> g4t: rgba(146, 194, 255, 0.92);
+    // 第四团：底部带的蓝色光团
+    in property <float> g4x: 0.5;
+    in property <float> g4y: 0.5;
+    in property <float> g4a: 0.6;
+    in property <float> g4s: 1;
+
+    callback close-requested();
+    callback toggle-run();
+    callback preset(int);
+    callback apply-custom(string);
+    callback slider-changed(float);
+
+    // 未缩放的设计尺寸，整体用 transform-scale 放大后居中
+    content := Rectangle {
+        width: 900px;
+        height: 560px;
+        x: (root.width - self.width * root.ui-scale) / 2;
+        y: (root.height - self.height * root.ui-scale) / 2;
+        transform-scale: root.ui-scale;
+        clip: true;
+
+        // ── 常驻底色：左粉 / 中白 / 右蓝。光团全飘到画外时也守得住构图 ──
+        Rectangle {
+            width: 100%; height: 100%;
+            background: Theme.base-gradient;
+        }
+        // ── 流动彩光：颜色随横向位置插值（左粉→淡紫→右蓝），光团只管往右漂 ──
+        Glow {
+            cx: root.g1x; cy: root.g1y;
+            size: 1040px * root.g1s;
+            tint: root.g1t;
+            fade: root.g1t.with-alpha(0);
+            opacity: root.g1a;
+        }
+        Glow {
+            cx: root.g2x; cy: root.g2y;
+            size: 1000px * root.g2s;
+            tint: root.g2t;
+            fade: root.g2t.with-alpha(0);
+            opacity: root.g2a;
+        }
+        Glow {
+            cx: root.g3x; cy: root.g3y;
+            size: 820px * root.g3s;
+            tint: Theme.glow-white;
+            fade: rgba(255, 255, 255, 0.0);
+            opacity: root.g3a;
+        }
+        Glow {
+            cx: root.g4x; cy: root.g4y;
+            size: 1060px * root.g4s;
+            tint: root.g4t;
+            fade: root.g4t.with-alpha(0);
+            opacity: root.g4a;
+        }
+        // ── 极薄白纱，压一点彩度保证文字可读 ──
+        Rectangle {
+            width: 100%; height: 100%;
+            background: Theme.veil;
+        }
+
+        VerticalLayout {
+            // ── 标题栏 ──
+            Titlebar {
+                title: "PetitPlanet FPS+";
+                // 用裁掉方形留白的版本：原图是 96×96 方画布，鱼只占 38% 高，
+                // 塞进 26px 见方后实际只有 10px 高，看着像条小虫
+                icon: @image-url("../assets/icon_title.png");
+            }
+
+            // ── 主体：左状态 / 右控制 ──
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-bottom: 20px;
+                spacing: 20px;
+
+                // ======== 左：亚克力状态卡片 ========
+                Rectangle {
+                    width: 330px;
+                    border-radius: 14px;
+                    background: Theme.card;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    drop-shadow-blur: 18px;
+                    drop-shadow-color: rgba(30, 40, 70, 0.10);
+                    drop-shadow-offset-y: 4px;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                width: 10px; height: 10px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                background: state == 2 ? Theme.ok : state == 3 ? Theme.warn : state == 1 ? Theme.accent : Theme.text-weak;
+                                opacity: state == 2 ? (pulse ? 1.0 : 0.35) : 1.0;
+                                animate opacity { duration: 900ms; easing: ease-in-out; }
+                            }
+                            Text {
+                                text: state == 0 ? "等待游戏启动" : state == 1 ? "已连接 · 待启动" : state == 2 ? "解锁中" : "护栏暂停";
+                                font-family: "MiSans Demibold";
+                                font-size: 15px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: pid > 0 ? "PID \{pid}" : "";
+                                font-size: 12px;
+                                color: Theme.text-weak;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        Text {
+                            text: mem-value > 0 ? "\{mem-value}" : "—";
+                            font-family: "MiSans Demibold";
+                            font-size: 72px;
+                            color: state == 2 ? Theme.accent : Theme.text;
+                            horizontal-alignment: center;
+                            animate color { duration: 200ms; }
+                        }
+                        Text {
+                            text: "内存当前帧率上限";
+                            font-size: 12px;
+                            color: Theme.text-weak;
+                            horizontal-alignment: center;
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        Rectangle { height: 1px; background: Theme.divider; }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "定位";
+                                font-size: 12px; color: Theme.text-weak;
+                            }
+                            Text {
+                                text: method == "" ? "—" : method;
+                                font-size: 12px; color: Theme.text-sub;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: "写入 \{writes}";
+                                font-size: 12px; color: Theme.text-weak;
+                            }
+                        }
+
+                        if note != "" : Text {
+                            text: note;
+                            font-size: 12px;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // ======== 右：控制区 ========
+                VerticalLayout {
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        Text {
+                            text: "目标帧率";
+                            font-family: "MiSans Demibold";
+                            font-size: 16px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: "\{target}";
+                            font-family: "MiSans Demibold";
+                            font-size: 30px;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: " fps";
+                            font-size: 13px;
+                            color: Theme.text-weak;
+                            vertical-alignment: bottom;
+                        }
+                    }
+
+                    // 目标帧率按钮：亚克力胶囊
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Chip { label: "60";  selected: target == 60;  clicked => { root.preset(60); } }
+                        Chip { label: "120"; selected: target == 120; clicked => { root.preset(120); } }
+                        Chip { label: "144"; selected: target == 144; clicked => { root.preset(144); } }
+                        Chip { label: "165"; selected: target == 165; clicked => { root.preset(165); } }
+                        Chip { label: "240"; selected: target == 240; clicked => { root.preset(240); } }
+                    }
+
+                    Slider {
+                        minimum: 30;
+                        maximum: 360;
+                        value: min(target, 360);
+                        changed(v) => { root.slider-changed(v); }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: "自定义";
+                            font-size: 13px;
+                            color: Theme.text-sub;
+                            vertical-alignment: center;
+                        }
+                        // 短版自定义输入：自带圆角描边，回车或点「应用」提交
+                        Rectangle {
+                            width: 120px;
+                            height: 36px;
+                            border-radius: 10px;
+                            background: Theme.glass;
+                            border-width: 1px;
+                            border-color: input.has-focus ? Theme.accent : Theme.card-border;
+                            animate border-color { duration: 140ms; }
+
+                            Text {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                text: "5 – 1000";
+                                font-size: 13px;
+                                color: Theme.text-weak;
+                                vertical-alignment: center;
+                                visible: input.text == "";
+                            }
+                            input := TextInput {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                text <=> root.custom-text;
+                                font-size: 13px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                accepted => { root.apply-custom(self.text); }
+                            }
+                        }
+                        // 应用：提交输入框里的值
+                        Rectangle {
+                            width: 72px;
+                            height: 36px;
+                            border-radius: 10px;
+                            background: apply-ta.has-hover ? Theme.accent : Theme.glass;
+                            border-width: 1px;
+                            border-color: apply-ta.has-hover ? transparent : Theme.card-border;
+                            animate background { duration: 140ms; }
+                            animate border-color { duration: 140ms; }
+
+                            Text {
+                                text: "应用";
+                                font-size: 13px;
+                                color: apply-ta.has-hover ? white : Theme.text-sub;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            apply-ta := TouchArea { clicked => { root.apply-custom(input.text); } }
+                        }
+                        // 占住剩余宽度，让「自定义」这一行靠左
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    // 主按钮
+                    Rectangle {
+                        height: 48px;
+                        border-radius: 12px;
+                        background: running
+                            ? (main-ta.has-hover ? rgba(224, 90, 90, 0.96) : rgba(224, 90, 90, 0.88))
+                            : (main-ta.has-hover ? #2A77F5 : Theme.accent);
+                        drop-shadow-blur: main-ta.has-hover ? 22px : 12px;
+                        drop-shadow-color: running ? rgba(224, 90, 90, 0.35) : rgba(76, 141, 255, 0.35);
+                        drop-shadow-offset-y: 4px;
+                        animate drop-shadow-blur { duration: 160ms; }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            y: (parent.height - 15px) / 2;
+                            height: 15px;
+                            if !running: Path {
+                                width: 12px; height: 13px;
+                                fill: white;
+                                MoveTo { x: 0; y: 0; }
+                                LineTo { x: 12; y: 6.5; }
+                                LineTo { x: 0; y: 13; }
+                                Close {}
+                            }
+                            if running: Rectangle {
+                                width: 11px; height: 11px;
+                                y: 1px;
+                                background: white;
+                            }
+                            Text {
+                                text: running ? "停止解锁" : "开始解锁";
+                                font-family: "MiSans Demibold";
+                                font-size: 15px;
+                                color: white;
+                                vertical-alignment: center;
+                            }
+                        }
+                        main-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-run(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: "修改游戏进程内存 · 自担风险";
+                            font-size: 11px;
+                            color: Theme.text-weak;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

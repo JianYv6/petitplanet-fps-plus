@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+
+[target.x86_64-pc-windows-msvc]
+# 静态 CRT：最终 exe 不依赖 VC++ 运行库（vello 纯 Rust，无 C++ 静态库冲突）
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/STACK:8000000"]

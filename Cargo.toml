@@ -1,0 +1,68 @@
+[package]
+name = "petitplanet-fps-plus"
+version = "0.1.0"
+edition = "2024"
+description = "PetitPlanet FPS+ frame-rate unlocker for Petit Planet"
+license = "MIT"
+repository = "https://github.com/JianYv6/petitplanet-fps-plus"
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "raw-window-handle-06",
+    # OpenGL 渲染后端：Windows 上最稳定，整窗绘制无缺失
+    "renderer-femtovg",
+] }
+i-slint-backend-winit = "1.19"
+winit = "0.30"
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
+muda = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+]
+
+# 模板 borderless.rs 使用 windows crate（与 windows-sys 是两个独立库）
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+slint-build = "1.19"
+winres = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

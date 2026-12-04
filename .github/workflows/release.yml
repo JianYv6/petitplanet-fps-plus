@@ -1,0 +1,27 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Rename
+        run: Copy-Item target/release/petitplanet-fps-plus.exe PetitPlanetFPS+.exe
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PetitPlanetFPS+
+          path: PetitPlanetFPS+.exe
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: PetitPlanetFPS+.exe
