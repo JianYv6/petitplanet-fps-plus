@@ -7,6 +7,10 @@
 > ⚠️ **使用前必读 [DISCLAIMER.md](DISCLAIMER.md)**：本工具通过读写游戏进程内存工作，
 > 违反游戏用户协议，存在封号风险，仅供学习研究，后果自负。
 
+## 下载
+
+[v0.1 预发行版](https://github.com/JianYv6/petitplanet-fps-plus/releases/tag/v0.1) · 单文件 7.5 MB，免安装、无需运行库，双击即用。
+
 ## 功能
 
 - 自动检测游戏进程，连接后一键解锁帧率上限
