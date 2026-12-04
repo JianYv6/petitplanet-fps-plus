@@ -79,6 +79,11 @@ cargo test
 内嵌 [MiSans](https://hyperos.mi.com/font/)（小米官方免费商用字体）子集，
 仅包含界面用字，详见 [NOTICE-MiSans.md](NOTICE-MiSans.md)。
 
+## 贡献者
+
+- **[JianYv6](https://github.com/JianYv6)** — 作者：需求、逆向验证、实机测试与发布
+- **[DeepSeek](https://www.deepseek.com)** — AI 协作：代码实现与文档撰写
+
 ## License
 
 MIT — 见 [LICENSE](LICENSE)。图标素材来自游戏内截图，版权归米哈游所有，
