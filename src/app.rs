@@ -218,6 +218,11 @@ pub fn run() {
         });
     }
 
+    // ---- 页脚小图标：交给系统默认浏览器打开 ----
+    ui.on_open_url(|url| {
+        open_in_browser(url.as_str());
+    });
+
     // ---- 状态轮询（UI 线程 Timer） ----
     let poll = Timer::default();
     {
@@ -628,6 +633,35 @@ fn compute_ui_scale() -> f32 {
         }
         (k * 100.0).round() / 100.0
     }
+}
+
+/// 用系统默认浏览器打开链接。
+/// 直接调 ShellExecuteW，不经过 cmd /c start，省掉一层引号转义。
+fn open_in_browser(url: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let op = wide("open");
+    let target = wide(url);
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+    log(format!("open-url: {url}"));
 }
 
 /// 从托盘恢复窗口

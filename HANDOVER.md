@@ -116,8 +116,8 @@ pyftsubset assets/MiSans-Medium.ttf --text-file=assets/subset_chars.txt \
 1. 修上面那个 E0432，编译出 exe
 2. 实机验证：亚克力模糊是否真的出来、圆角是否平滑、最大化是否贴边正确
 3. 界面文字对比度（上一版灰字在亮色毛玻璃上偏淡，已调深但未验证）
-4. `Cargo.toml` 里 `repository` 还是占位 `https://github.com/yourname/petitplanet-fps-plus`，改成实际仓库地址
-5. 打 GitHub 仓库 zip、写 Release
+4. `Cargo.toml` 的 `repository` 已指向 <https://github.com/JianYv6/petitplanet-fps-plus>
+5. 仓库已上线（public，只有源码；暂未打 zip、暂未做 Release）
 
 ## 八、说明
 
