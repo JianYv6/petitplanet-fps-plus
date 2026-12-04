@@ -2,7 +2,7 @@
 
 星布谷地（Petit Planet）帧率解锁器 · Rust + Slint · 单文件 · Win11 亚克力毛玻璃界面
 
-![icon](assets/icon_1024.png)
+![界面预览](assets/screenshot.png)
 
 > ⚠️ **使用前必读 [DISCLAIMER.md](DISCLAIMER.md)**：本工具通过读写游戏进程内存工作，
 > 违反游戏用户协议，存在封号风险，仅供学习研究，后果自负。

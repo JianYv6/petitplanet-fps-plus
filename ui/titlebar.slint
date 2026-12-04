@@ -78,21 +78,21 @@ export component Titlebar inherits Rectangle {
             // 图标与标题改为绝对定位：交叉轴居中在布局里不稳定，直接算像素更可控
             // Icon and title absolutely positioned: cross-axis centering in layouts
             // proved unreliable on this backend, explicit pixels are deterministic.
-            // 图标按鱼身实际比例（约 2.2:1）给框：高度 22px 就是鱼的高度，
-            // 之前用 26×26 方框去装扁平鱼身，鱼只有 10px 高，才显得小。
+            // 图标按鱼身实际比例（约 2.2:1）给框：高度就是鱼的高度。
+            // 42×22 时鱼比标题字高出一截，压到 35×16 与 14px 标题字视觉齐平。
             if has-icon: Image {
                 x: 12px;
                 y: (parent.height - self.height) / 2;
-                width: 52px;
-                height: 22px;
+                width: 35px;
+                height: 16px;
                 source: root.icon;
                 image-fit: contain;
             }
 
             Text {
-                x: has-icon ? 72px : 12px;
+                x: has-icon ? 57px : 12px;
                 y: 0;
-                width: parent.width - (has-icon ? 80px : 20px);
+                width: parent.width - (has-icon ? 65px : 20px);
                 height: parent.height;
                 text: root.title;
                 font-family: "MiSans Demibold";

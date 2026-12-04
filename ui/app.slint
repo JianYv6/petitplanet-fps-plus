@@ -503,6 +503,15 @@ export component AppWindow inherits Window {
                             clicked => { root.open-url("https://space.bilibili.com/37078491"); }
                         }
 
+                        // 版本号：跟仓库 tag 对齐
+                        Rectangle { width: 2px; }
+                        Text {
+                            text: "v0.1";
+                            font-size: 11px;
+                            color: Theme.text-weak;
+                            vertical-alignment: center;
+                        }
+
                         Rectangle { horizontal-stretch: 1; }
 
                         Text {
