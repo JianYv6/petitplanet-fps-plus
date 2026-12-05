@@ -1,6 +1,6 @@
 # PetitPlanet FPS+
 
-星布谷地（Petit Planet）帧率解锁器 · Rust + Slint · 单文件 · Win11 亚克力毛玻璃界面
+星布谷地（Petit Planet）帧率解锁器 · Rust · 参考小米我的设备界面UI
 
 ![界面预览](assets/screenshot.png)
 
@@ -81,8 +81,8 @@ cargo test
 
 ## 贡献者
 
-- **[JianYv6](https://github.com/JianYv6)** — 作者：需求、逆向验证、实机测试与发布
-- **[DeepSeek](https://www.deepseek.com)** — AI 协作：代码实现与文档撰写
+- **[JianYv6](https://github.com/JianYv6)** — 作者
+- **[DeepSeek](https://www.deepseek.com)** — AI 协作
 
 ## License
 
