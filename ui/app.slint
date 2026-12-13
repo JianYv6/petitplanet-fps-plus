@@ -190,6 +190,10 @@ export component AppWindow inherits Window {
         height: 560px;
         x: (root.width - self.width * root.ui-scale) / 2;
         y: (root.height - self.height * root.ui-scale) / 2;
+        // transform-scale 默认以元素中心为原点缩放。这里必须锚定左上角，
+        // 才能和上面的 x/y 居中算式对上；否则 ui-scale≠1 时（1440p + 100% 缩放）
+        // 整块界面会向左上偏移 (900/2)*(s-1)、(560/2)*(s-1) 并被窗口裁掉。
+        transform-origin: { x: 0px, y: 0px };
         transform-scale: root.ui-scale;
         clip: true;
 
