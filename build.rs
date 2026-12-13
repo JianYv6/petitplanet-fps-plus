@@ -36,8 +36,8 @@ fn main() {
         let rc_body = format!(
             r#"#pragma code_page(65001)
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 {{
@@ -47,8 +47,8 @@ BLOCK "000004b0"
 {{
 VALUE "ProductName", "PetitPlanet FPS+"
 VALUE "FileDescription", "PetitPlanet FPS+ frame-rate unlocker"
-VALUE "FileVersion", "0.1.0.0"
-VALUE "ProductVersion", "0.1.0.0"
+VALUE "FileVersion", "0.2.0.0"
+VALUE "ProductVersion", "0.2.0.0"
 VALUE "LegalCopyright", "MIT License"
 }}
 }}
@@ -92,8 +92,8 @@ fn winres_fallback(cross: bool, out: &str) {
     res.set_manifest_file("app.manifest");
     res.set("ProductName", "PetitPlanet FPS+");
     res.set("FileDescription", "PetitPlanet FPS+ frame-rate unlocker");
-    res.set("FileVersion", "0.1.0.0");
-    res.set("ProductVersion", "0.1.0.0");
+    res.set("FileVersion", "0.2.0.0");
+    res.set("ProductVersion", "0.2.0.0");
     res.set("LegalCopyright", "MIT License");
     if cross {
         res.set_windres_path("x86_64-w64-mingw32-windres");

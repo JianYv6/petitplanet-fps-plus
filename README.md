@@ -9,7 +9,12 @@
 
 ## 下载
 
-[v0.1 预发行版](https://github.com/JianYv6/petitplanet-fps-plus/releases/tag/v0.1) · 单文件 7.5 MB，免安装、无需运行库，双击即用。
+[v0.2](https://github.com/JianYv6/petitplanet-fps-plus/releases/tag/v0.2) · 单文件 7.5 MB，免安装、无需运行库，双击即用。
+
+## 更新日志
+
+- **v0.2** — 修复 2560×1440 + 显示缩放 100% 下界面整体向左上偏移的问题（[#1](https://github.com/JianYv6/petitplanet-fps-plus/issues/1)）：`content` 的 `transform-scale` 原点改为左上角，与居中算式对齐；窗口版本号同步更新。
+- **v0.1** — 首个预发行版。
 
 ## 功能
 
