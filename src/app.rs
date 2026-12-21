@@ -1,6 +1,6 @@
 //! UI 主逻辑：窗口装配（模板平台层）、高分屏缩放、流动彩光、托盘、引擎桥接。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
+use crate::config::{self, Config};
+use crate::engine::process::LaunchOutcome;
 use crate::engine::{self, Command, Method, State, Status, FPS_MAX, FPS_MIN};
 use crate::platform::{
     self, CornerPreference, TitlebarButtons, WindowAttributes, WindowFrame,
@@ -27,6 +29,14 @@ pub fn run() {
     let dark = platform::is_system_dark_mode();
     let win11 = crate::sys_info::is_win11();
     let ui_scale = compute_ui_scale();
+    let initial_cfg = config::load();
+    let initial_target = initial_cfg.target_fps.clamp(FPS_MIN, FPS_MAX);
+    let start_hidden = initial_cfg.auto_start && initial_cfg.auto_minimize;
+    // 无感启动守卫：winit 在进入事件循环首帧时可能重新显示窗口，
+    // 前 2 秒（20 × 100ms）内若仍检测到窗口可见，强制原生 SW_HIDE 收进托盘。
+    // 一旦用户主动从托盘打开主窗口，立即清零此计数。
+    let hide_guard_ticks = Rc::new(Cell::new(if start_hidden { 20u32 } else { 0u32 }));
+    let cfg_cell = Rc::new(RefCell::new(initial_cfg.clone()));
 
     // CBT Hook：在窗口首帧之前注入亚克力/圆角/暗色，并同步安装无边框子类化
     let frame_holder: Arc<Mutex<Option<WindowFrame<AppWindow>>>> = Arc::new(Mutex::new(None));
@@ -44,6 +54,14 @@ pub fn run() {
                 if let Some(frame) = frame_holder.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     frame.apply_to_hwnd(h);
                 }
+                if start_hidden {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                            hwnd,
+                            windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                        );
+                    }
+                }
             }
         },
     );
@@ -56,8 +74,11 @@ pub fn run() {
     let ui = AppWindow::new().expect("create window");
     ui.global::<Theme>().set_dark(dark);
     ui.set_ui_scale(ui_scale);
-    ui.set_target(120);
+    ui.set_target(initial_target as i32);
     ui.set_custom_text(SharedString::from(""));
+    ui.set_auto_start(initial_cfg.auto_start);
+    ui.set_auto_minimize(initial_cfg.auto_minimize);
+    ui.set_game_path(SharedString::from(initial_cfg.game_path.as_str()));
 
     let controls = ui.global::<WindowControls>();
     controls.set_ui_scale(ui_scale);
@@ -78,7 +99,7 @@ pub fn run() {
     platform::apply_mica_effect(&ui, |a| a.set_is_backdrop_active(true), hook_ok);
     platform::setup_global_window_controls(&ui, frame.clone(), buttons);
 
-    log(format!("before show: backdrop_active={}", ui.get_is_backdrop_active()));
+    log(format!("before show: backdrop_active={} start_hidden={start_hidden}", ui.get_is_backdrop_active()));
     ui.show().expect("show window");
     log(format!("after show: backdrop_active={} hwnd={}", ui.get_is_backdrop_active(), hwnd_cell.load(Ordering::SeqCst)));
 
@@ -93,14 +114,77 @@ pub fn run() {
         ui.set_is_backdrop_active(win11);
     }
 
+    // 无感启动模式下：主窗口立即原生隐藏进托盘（不能调 Slint 的 window().hide()，否则事件循环会退出）
+    if start_hidden {
+        let mut hwnd = hwnd_cell.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            hwnd = find_own_hwnd();
+            if hwnd != 0 {
+                hwnd_cell.store(hwnd, Ordering::SeqCst);
+            }
+        }
+        let visible_before = if hwnd != 0 {
+            let v = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _)
+            };
+            v != 0
+        } else {
+            false
+        };
+        if hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd as _,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+        }
+        config::log_event(format!(
+            "无感启动模式已启用：hwnd={hwnd} visible_before={visible_before}，已请求隐藏到系统托盘"
+        ));
+    }
+
     // ---- 引擎通道 ----
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     let (status_tx, status_rx) = mpsc::channel::<Status>();
     engine::writer::spawn(cmd_rx, status_tx);
+    cmd_tx.send(Command::SetTarget(initial_target)).ok();
 
     // ---- 托盘 ----
     let tray = crate::tray::create();
     let tray_menu_ids = crate::tray::menu_ids();
+    let tray_ref = Rc::new(tray);
+
+    // ---- 无感启动游戏 ----
+    let (launch_tx, launch_rx) = mpsc::channel::<Result<LaunchOutcome, String>>();
+    let launch_note_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    if initial_cfg.auto_start {
+        cmd_tx.send(Command::Start).ok();
+        let game_path = if initial_cfg.game_path.trim().is_empty() {
+            let detected = engine::process::detect_game_path().unwrap_or_default();
+            if !detected.is_empty() {
+                config::log_event(format!("自动启动时未配置路径，已自动检测到：{detected}"));
+                let mut cfg = cfg_cell.borrow_mut();
+                cfg.game_path = detected.clone();
+                let _ = config::save(&cfg);
+                ui.set_game_path(SharedString::from(detected.as_str()));
+            }
+            detected
+        } else {
+            initial_cfg.game_path.clone()
+        };
+        config::log_event(format!(
+            "开始自动启动游戏：path={:?} target_fps={} auto_minimize={}",
+            game_path, initial_target, initial_cfg.auto_minimize
+        ));
+        std::thread::Builder::new()
+            .name("game-launcher".into())
+            .spawn(move || {
+                let res = engine::process::launch_game(&game_path);
+                let _ = launch_tx.send(res);
+            })
+            .ok();
+    }
 
     // ---- 动画定时器（呼吸灯 / 流动彩光）----
     // 窗口被原生 SW_HIDE 藏进托盘时，Slint 并不知道窗口已经不可见，
@@ -176,9 +260,11 @@ pub fn run() {
     {
         let cmd_tx = cmd_tx.clone();
         let weak = ui.as_weak();
+        let cfg_cell = Rc::clone(&cfg_cell);
         ui.on_preset(move |v| {
             let v = (v as u32).clamp(FPS_MIN, FPS_MAX);
             cmd_tx.send(Command::SetTarget(v)).ok();
+            save_target_fps(&cfg_cell, v);
             if let Some(u) = weak.upgrade() {
                 u.set_target(v as i32);
             }
@@ -187,9 +273,11 @@ pub fn run() {
     {
         let cmd_tx = cmd_tx.clone();
         let weak = ui.as_weak();
+        let cfg_cell = Rc::clone(&cfg_cell);
         ui.on_slider_changed(move |v| {
             let v = (v.round() as u32).clamp(FPS_MIN, FPS_MAX);
             cmd_tx.send(Command::SetTarget(v)).ok();
+            save_target_fps(&cfg_cell, v);
             if let Some(u) = weak.upgrade() {
                 u.set_target(v as i32);
             }
@@ -198,6 +286,7 @@ pub fn run() {
     {
         let cmd_tx = cmd_tx.clone();
         let weak = ui.as_weak();
+        let cfg_cell = Rc::clone(&cfg_cell);
         ui.on_apply_custom(move |text| {
             let Some(u) = weak.upgrade() else { return };
             // 空白处点击也会走到这里；空输入就当没发生过，别把框里塞上数字
@@ -208,11 +297,111 @@ pub fn run() {
             match trimmed.parse::<u32>() {
                 Ok(v) if (FPS_MIN..=FPS_MAX).contains(&v) => {
                     cmd_tx.send(Command::SetTarget(v)).ok();
+                    save_target_fps(&cfg_cell, v);
                     u.set_target(v as i32);
                     u.set_custom_text(SharedString::from(""));
                 }
                 _ => {
                     u.set_custom_text(SharedString::from(format!("{}", u.get_target())));
+                }
+            }
+        });
+    }
+
+    // ---- 设置面板回调 ----
+    {
+        let weak = ui.as_weak();
+        let cfg_cell = Rc::clone(&cfg_cell);
+        ui.on_open_settings(move || {
+            let Some(u) = weak.upgrade() else { return };
+            let cfg = cfg_cell.borrow();
+            u.set_auto_start(cfg.auto_start);
+            u.set_auto_minimize(cfg.auto_minimize);
+            if cfg.game_path.trim().is_empty() {
+                if let Some(detected) = engine::process::detect_game_path() {
+                    u.set_game_path(SharedString::from(detected));
+                    u.set_settings_tip(SharedString::from("已自动检测到游戏路径，请确认后保存"));
+                    u.set_settings_tip_error(false);
+                } else {
+                    u.set_game_path(SharedString::from(""));
+                    u.set_settings_tip(SharedString::from(""));
+                    u.set_settings_tip_error(false);
+                }
+            } else {
+                u.set_game_path(SharedString::from(cfg.game_path.as_str()));
+                u.set_settings_tip(SharedString::from(""));
+                u.set_settings_tip_error(false);
+            }
+            u.set_settings_open(true);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_detect_game_path(move || {
+            let Some(u) = weak.upgrade() else { return };
+            if let Some(detected) = engine::process::detect_game_path() {
+                u.set_game_path(SharedString::from(detected));
+                u.set_settings_tip(SharedString::from("已自动检测到游戏路径"));
+                u.set_settings_tip_error(false);
+            } else {
+                u.set_settings_tip(SharedString::from("未自动检测到游戏路径，请点击「浏览」手动选择"));
+                u.set_settings_tip_error(true);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let hwnd_cell = Arc::clone(&hwnd_cell);
+        ui.on_browse_game_path(move || {
+            let Some(u) = weak.upgrade() else { return };
+            let hwnd = hwnd_cell.load(Ordering::SeqCst);
+            if let Some(path) = pick_game_exe(hwnd) {
+                u.set_game_path(SharedString::from(path));
+                u.set_settings_tip(SharedString::from(""));
+                u.set_settings_tip_error(false);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_cell = Rc::clone(&cfg_cell);
+        ui.on_save_settings(move |auto_start, auto_minimize, game_path| {
+            let Some(u) = weak.upgrade() else { return };
+            let cleaned_path = game_path.trim().trim_matches('"').to_string();
+            if auto_start && cleaned_path.is_empty() {
+                u.set_settings_tip(SharedString::from("开启自动启动前请先设置游戏路径"));
+                u.set_settings_tip_error(true);
+                return;
+            }
+            if auto_start && !std::path::Path::new(&cleaned_path).is_file() {
+                u.set_settings_tip(SharedString::from("警告：当前路径未找到文件，保存后请确认路径正确"));
+                u.set_settings_tip_error(true);
+            } else {
+                u.set_settings_tip(SharedString::from("设置已保存"));
+                u.set_settings_tip_error(false);
+            }
+
+            let mut cfg = cfg_cell.borrow_mut();
+            cfg.auto_start = auto_start;
+            cfg.auto_minimize = auto_minimize;
+            cfg.game_path = cleaned_path.clone();
+            cfg.target_fps = (u.get_target() as u32).clamp(FPS_MIN, FPS_MAX);
+            match config::save(&cfg) {
+                Ok(()) => {
+                    config::log_event(format!(
+                        "保存设置：auto_start={} auto_minimize={} game_path={:?} target_fps={}",
+                        cfg.auto_start, cfg.auto_minimize, cfg.game_path, cfg.target_fps
+                    ));
+                    u.set_game_path(SharedString::from(cleaned_path));
+                    if !u.get_settings_tip_error() {
+                        u.set_settings_open(false);
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("保存配置失败：{err}");
+                    config::log_event(&msg);
+                    u.set_settings_tip(SharedString::from(msg));
+                    u.set_settings_tip_error(true);
                 }
             }
         });
@@ -232,8 +421,37 @@ pub fn run() {
         let anim_pulse = Rc::clone(&anim_pulse);
         let anim_glow = Rc::clone(&anim_glow);
         let dark_state = Rc::new(RefCell::new((dark, 0u32)));
+        let tray_for_poll = Rc::clone(&tray_ref);
+        let launch_note_for_poll = Rc::clone(&launch_note_cell);
+        let hide_guard_for_poll = Rc::clone(&hide_guard_ticks);
         poll.start(TimerMode::Repeated, Duration::from_millis(100), move || {
             let Some(u) = weak.upgrade() else { return };
+
+            // 自动启动游戏结果
+            while let Ok(res) = launch_rx.try_recv() {
+                match res {
+                    Ok(LaunchOutcome::AlreadyRunning) => {
+                        config::log_event("检测到游戏已在运行，跳过重复启动，直接应用帧率解锁");
+                        *launch_note_for_poll.borrow_mut() = None;
+                        crate::tray::set_tooltip(tray_for_poll.as_ref().as_ref(), "PetitPlanet FPS+ — 正在解锁帧率");
+                    }
+                    Ok(LaunchOutcome::Launched(pid)) => {
+                        config::log_event(format!("游戏已启动（PID={pid:?}），等待加载并应用帧率解锁"));
+                        *launch_note_for_poll.borrow_mut() = None;
+                        crate::tray::set_tooltip(tray_for_poll.as_ref().as_ref(), "PetitPlanet FPS+ — 已启动游戏，等待解锁");
+                    }
+                    Err(err) => {
+                        let msg = format!("自动启动失败：{err}");
+                        config::log_event(&msg);
+                        *launch_note_for_poll.borrow_mut() = Some(msg.clone());
+                        u.set_note(SharedString::from(msg.as_str()));
+                        crate::tray::set_tooltip(
+                            tray_for_poll.as_ref().as_ref(),
+                            &format!("PetitPlanet FPS+ — {msg}"),
+                        );
+                    }
+                }
+            }
 
             let mut latest: Option<Status> = None;
             while let Ok(s) = status_rx.try_recv() {
@@ -255,7 +473,16 @@ pub fn run() {
                 }));
                 u.set_mem_value(s.mem_value as i32);
                 u.set_writes(s.writes.min(i32::MAX as u64) as i32);
-                u.set_note(SharedString::from(s.note));
+                if s.state == State::Running {
+                    *launch_note_for_poll.borrow_mut() = None;
+                }
+                if !s.note.is_empty() {
+                    u.set_note(SharedString::from(s.note));
+                } else if let Some(ln) = launch_note_for_poll.borrow().as_ref() {
+                    u.set_note(SharedString::from(ln.as_str()));
+                } else {
+                    u.set_note(SharedString::from(""));
+                }
             }
 
             // 托盘事件
@@ -266,17 +493,48 @@ pub fn run() {
                     ..
                 } = ev
                 {
+                    hide_guard_for_poll.set(0);
                     show_window(&u, hwnd_cell.load(Ordering::SeqCst));
                     resume_animation(&anim_pulse, &anim_glow);
                 }
             }
             while let Ok(ev) = muda::MenuEvent::receiver().try_recv() {
                 if ev.id == tray_menu_ids.0 {
+                    hide_guard_for_poll.set(0);
                     show_window(&u, hwnd_cell.load(Ordering::SeqCst));
                     resume_animation(&anim_pulse, &anim_glow);
                 } else if ev.id == tray_menu_ids.1 {
                     cmd_tx.send(Command::Quit).ok();
                     slint::quit_event_loop().ok();
+                }
+            }
+
+            // 无感启动隐藏守卫：防止 winit 在进入事件循环首帧时把窗口重新显示出来
+            let remain = hide_guard_for_poll.get();
+            if remain > 0 {
+                hide_guard_for_poll.set(remain - 1);
+                let mut hwnd = hwnd_cell.load(Ordering::SeqCst);
+                if hwnd == 0 {
+                    hwnd = find_own_hwnd();
+                    if hwnd != 0 {
+                        hwnd_cell.store(hwnd, Ordering::SeqCst);
+                    }
+                }
+                if hwnd != 0 {
+                    let visible = unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _)
+                    } != 0;
+                    if visible {
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                hwnd as _,
+                                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                            );
+                        }
+                        anim_pulse.stop();
+                        anim_glow.stop();
+                        config::log_event(format!("无感启动守卫：检测到窗口被重新显示，已再次隐藏（hwnd={hwnd}）"));
+                    }
                 }
             }
 
@@ -388,9 +646,107 @@ pub fn run() {
         });
     }
 
+    if start_hidden {
+        anim_pulse.stop();
+        anim_glow.stop();
+    }
+
     slint::run_event_loop().expect("event loop");
     cmd_tx.send(Command::Quit).ok();
-    drop(tray);
+    drop(tray_ref);
+}
+
+fn save_target_fps(cfg_cell: &Rc<RefCell<Config>>, fps: u32) {
+    let mut cfg = cfg_cell.borrow_mut();
+    if cfg.target_fps != fps {
+        cfg.target_fps = fps;
+        if let Err(err) = config::save(&cfg) {
+            config::log_event(format!("保存目标帧率失败：{err}"));
+        }
+    }
+}
+
+/// 调用 Windows 原生文件对话框选择游戏可执行文件（零额外依赖）。
+fn pick_game_exe(owner_hwnd: isize) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OpenFileNameW {
+        lStructSize: u32,
+        hwndOwner: isize,
+        hInstance: isize,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut u16,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: usize,
+        lpTemplateName: *const u16,
+        pvReserved: *mut core::ffi::c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    let mut file_buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择 PetitPlanet.exe\0".encode_utf16().collect();
+
+    let mut ofn = OpenFileNameW {
+        lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwndOwner: owner_hwnd,
+        hInstance: 0,
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: std::ptr::null(),
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: std::ptr::null(),
+        lCustData: 0,
+        lpfnHook: 0,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = OsString::from_wide(&file_buf[..end]).to_string_lossy().into_owned();
+    if path.is_empty() { None } else { Some(path) }
 }
 
 /// 调试日志（仅在 PETITPLANET_DEBUG=1 时启用）
@@ -691,36 +1047,58 @@ fn resume_animation(pulse: &Timer, glow: &Timer) {
     }
 }
 
-/// 按本进程 PID 枚举顶层窗口取 HWND（Hook 未触发时的兜底）
+/// 按本进程 PID 枚举顶层窗口取主窗口 HWND（Hook 未触发时的兜底）。
+/// 优先匹配无 owner 且标题包含 `"PetitPlanet FPS+"` 的顶层窗口，避免误选 IME/辅助窗口。
 fn find_own_hwnd() -> isize {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindow,
+        EnumWindows, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow, GW_OWNER,
     };
 
     struct Ctx {
         pid: u32,
-        hwnd: isize,
+        matched: isize,
+        fallback: isize,
     }
     unsafe extern "system" fn enum_cb(hwnd: *mut core::ffi::c_void, lparam: isize) -> i32 {
-        let ctx = &mut *(lparam as *mut Ctx);
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == ctx.pid && IsWindow(hwnd) != 0 {
-            ctx.hwnd = hwnd as isize;
-            return 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == ctx.pid && unsafe { IsWindow(hwnd) } != 0 {
+            let has_owner = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+            if !has_owner {
+                let mut title = [0u16; 128];
+                let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+                if len > 0 {
+                    let s = String::from_utf16_lossy(&title[..len as usize]);
+                    if s.contains("PetitPlanet FPS+") {
+                        ctx.matched = hwnd as isize;
+                        return 0;
+                    }
+                }
+                if ctx.fallback == 0 {
+                    ctx.fallback = hwnd as isize;
+                }
+            }
         }
         1
     }
 
     let pid = unsafe { GetCurrentProcessId() };
     for _ in 0..30 {
-        let mut ctx = Ctx { pid, hwnd: 0 };
+        let mut ctx = Ctx {
+            pid,
+            matched: 0,
+            fallback: 0,
+        };
         unsafe {
             EnumWindows(Some(enum_cb), &mut ctx as *mut Ctx as isize);
         }
-        if ctx.hwnd != 0 {
-            return ctx.hwnd;
+        if ctx.matched != 0 {
+            return ctx.matched;
+        }
+        if ctx.fallback != 0 {
+            return ctx.fallback;
         }
         std::thread::sleep(Duration::from_millis(100));
     }

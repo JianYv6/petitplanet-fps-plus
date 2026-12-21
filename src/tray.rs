@@ -46,3 +46,9 @@ pub fn menu_ids() -> (muda::MenuId, muda::MenuId) {
     let ids = IDS.get().expect("tray not created");
     (ids.0.clone(), ids.1.clone())
 }
+
+pub fn set_tooltip(tray: Option<&TrayIcon>, text: &str) {
+    if let Some(t) = tray {
+        let _ = t.set_tooltip(Some(text));
+    }
+}
