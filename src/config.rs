@@ -16,6 +16,10 @@ pub struct Config {
     pub auto_start: bool,
     /// 开启自动启动时，是否自动最小化到系统托盘（默认开启）。
     pub auto_minimize: bool,
+    /// 从主界面/托盘手动启动游戏成功后，是否自动最小化到系统托盘（默认关闭）。
+    pub minimize_on_launch: bool,
+    /// 检测到游戏关闭后，是否自动退出本程序（默认关闭）。
+    pub auto_exit: bool,
     /// 目标帧率上限（默认 120）。
     pub target_fps: u32,
 }
@@ -26,6 +30,8 @@ impl Default for Config {
             game_path: String::new(),
             auto_start: false,
             auto_minimize: true,
+            minimize_on_launch: false,
+            auto_exit: false,
             target_fps: 120,
         }
     }
@@ -106,6 +112,16 @@ pub fn parse(text: &str) -> Config {
                     cfg.auto_minimize = b;
                 }
             }
+            "minimize_on_launch" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.minimize_on_launch = b;
+                }
+            }
+            "auto_exit" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.auto_exit = b;
+                }
+            }
             "target_fps" => {
                 if let Ok(fps) = val.parse::<u32>() {
                     cfg.target_fps = fps.clamp(FPS_MIN, FPS_MAX);
@@ -124,10 +140,14 @@ pub fn serialize(cfg: &Config) -> String {
 game_path={}\r\n\
 auto_start={}\r\n\
 auto_minimize={}\r\n\
+minimize_on_launch={}\r\n\
+auto_exit={}\r\n\
 target_fps={}\r\n",
         cfg.game_path.trim(),
         cfg.auto_start,
         cfg.auto_minimize,
+        cfg.minimize_on_launch,
+        cfg.auto_exit,
         target
     )
 }
@@ -149,6 +169,8 @@ mod tests {
         let cfg = Config::default();
         assert!(!cfg.auto_start);
         assert!(cfg.auto_minimize);
+        assert!(!cfg.minimize_on_launch);
+        assert!(!cfg.auto_exit);
         assert_eq!(cfg.game_path, "");
         assert_eq!(cfg.target_fps, 120);
     }
@@ -159,6 +181,8 @@ mod tests {
             game_path: r"D:\Games\星布谷地 Petit Planet\PetitPlanet.exe".to_string(),
             auto_start: true,
             auto_minimize: false,
+            minimize_on_launch: true,
+            auto_exit: true,
             target_fps: 165,
         };
         let text = serialize(&original);
@@ -174,12 +198,16 @@ mod tests {
 invalid line without equals
 auto_start = 1
 auto_minimize = off
+minimize_on_launch = yes
+auto_exit = true
 target_fps = 99999
 unknown_key = foo
 ";
         let cfg = parse(raw);
         assert!(cfg.auto_start);
         assert!(!cfg.auto_minimize);
+        assert!(cfg.minimize_on_launch);
+        assert!(cfg.auto_exit);
         assert_eq!(cfg.target_fps, FPS_MAX);
         assert_eq!(cfg.game_path, "");
     }
