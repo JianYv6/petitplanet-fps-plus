@@ -9,10 +9,11 @@
 
 ## 下载
 
-[v0.2](https://github.com/JianYv6/petitplanet-fps-plus/releases/tag/v0.2) · 单文件 7.5 MB，免安装、无需运行库，双击即用。
+[v0.3](https://github.com/JianYv6/petitplanet-fps-plus/releases/tag/v0.3) · 单文件、免安装、无需运行库，双击即用。
 
 ## 更新日志
 
+- **v0.3** — 合并 PR [#4](https://github.com/JianYv6/petitplanet-fps-plus/pull/4)（无感启动、主界面/托盘快捷启动游戏、关闭游戏自动退出、四级游戏路径自动检测）；配置文件移至游戏目录下的 `PetitPlanetFPS+.ini`，不再在 exe 同目录生成 ini 或日志文件；默认目标帧率 120，版本号同步升至 v0.3。
 - **v0.2** — 修复 2560×1440 + 显示缩放 100% 下界面整体向左上偏移的问题（[#1](https://github.com/JianYv6/petitplanet-fps-plus/issues/1)）：`content` 的 `transform-scale` 原点改为左上角，与居中算式对齐；窗口版本号同步更新。
 - **v0.1** — 首个预发行版。
 
@@ -26,7 +27,7 @@
 - 最小化到托盘，游戏退出自动等待、重开自动重连
 - 主界面与系统托盘快捷「启动游戏」入口，支持自动检测游戏路径（运行中进程 / 米哈游启动器 HYP 注册表 / 卸载注册表 / 常见目录）
 - 设置面板支持「无感启动」（启动软件时自动拉起游戏、解锁帧率并零窗口静默驻留托盘）、「启动游戏后最小化到托盘」与「关闭游戏后自动退出」（均默认关闭）
-- 配置与事件日志保存在 exe 同目录的 `petitplanet-fps-plus.ini` / `petitplanet-fps-plus.log`
+- 配置文件保存在游戏目录下的 `PetitPlanetFPS+.ini`（不污染 exe 所在目录，也不生成事件日志文件）；找不到游戏目录时仅本次运行内存生效，绝不写入 exe 目录
 - 单个 exe，无运行库依赖，双击即用（自动请求管理员权限）
 
 ## 原理

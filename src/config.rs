@@ -1,11 +1,12 @@
-//! 配置文件读写（零外部依赖的极简 key=value 格式，保存在 exe 同目录）。
+//! 配置文件读写（零外部依赖的极简 key=value 格式）。
+//! 配置文件保存在游戏 exe 所在目录（PetitPlanetFPS+.ini，避开游戏官方 config.ini），
+//! 关闭事件日志落盘，exe 同目录不产生任何 ini/log 文件；默认帧率为 120。
 
 use std::path::{Path, PathBuf};
 
 use crate::engine::{FPS_MAX, FPS_MIN};
 
-const CONFIG_FILE_NAME: &str = "petitplanet-fps-plus.ini";
-const LOG_FILE_NAME: &str = "petitplanet-fps-plus.log";
+const CONFIG_FILE_NAME: &str = "PetitPlanetFPS+.ini";
 
 /// 软件持久化配置。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,55 +38,43 @@ impl Default for Config {
     }
 }
 
-/// 配置文件所在目录：优先 exe 同目录，失败则回退到当前工作目录。
-pub fn app_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+/// 解析游戏 exe 所在目录作为配置目录（优先正在运行的游戏进程，其次 HYP 注册表等自动检测）。
+fn game_config_dir() -> Option<PathBuf> {
+    let exe = crate::engine::process::detect_game_path()?;
+    let dir = Path::new(&exe).parent()?.to_path_buf();
+    if dir.is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
 }
 
-pub fn config_path() -> PathBuf {
-    app_dir().join(CONFIG_FILE_NAME)
+/// 配置文件路径：游戏目录下的 PetitPlanetFPS+.ini；找不到游戏目录时返回 None。
+pub fn config_path() -> Option<PathBuf> {
+    game_config_dir().map(|dir| dir.join(CONFIG_FILE_NAME))
 }
 
-pub fn log_path() -> PathBuf {
-    app_dir().join(LOG_FILE_NAME)
-}
-
-/// 读取配置；文件不存在或解析失败时返回默认值，绝不阻塞启动。
+/// 读取配置；文件不存在或解析失败时返回默认值（默认 120 帧），绝不阻塞启动。
 pub fn load() -> Config {
-    let path = config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text),
-        Err(_) => Config::default(),
+    if let Some(path) = config_path() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return parse(&text);
+        }
     }
+    Config::default()
 }
 
-/// 保存配置到 exe 同目录。
+/// 保存配置到游戏目录；若找不到游戏目录则仅本次内存生效，绝不写入 exe 所在目录。
 pub fn save(cfg: &Config) -> std::io::Result<()> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let Some(path) = config_path() else {
+        return Ok(());
+    };
     std::fs::write(path, serialize(cfg))
 }
 
-/// 追加一条带时间戳的事件日志（用于记录自动启动、失败原因等）。
-/// 写入失败时静默忽略，不得影响软件正常运行。
+/// 关闭事件日志落盘：保留函数签名以兼容原有调用点，不生成任何 .log 文件。
 pub fn log_event(msg: impl std::fmt::Display) {
-    use std::io::Write;
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path())
-    {
-        let _ = writeln!(f, "[{secs}] {msg}");
-    }
+    let _ = msg;
 }
 
 pub fn parse(text: &str) -> Config {
