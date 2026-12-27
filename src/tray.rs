@@ -1,13 +1,45 @@
-//! 系统托盘：左键显示窗口，菜单提供显示 / 退出。
+//! 系统托盘：左键显示窗口，菜单提供显示 / 启动游戏 / 退出。
+
+use std::cell::{Cell, RefCell};
 
 use muda::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-pub struct TrayIds(pub muda::MenuId, pub muda::MenuId);
+pub struct TrayHandle {
+    icon: TrayIcon,
+    pub show_id: muda::MenuId,
+    pub launch_id: muda::MenuId,
+    pub quit_id: muda::MenuId,
+    launch_item: MenuItem,
+    last_launch_enabled: Cell<bool>,
+    last_launch_label: RefCell<String>,
+    last_tooltip: RefCell<String>,
+}
 
-static IDS: std::sync::OnceLock<TrayIds> = std::sync::OnceLock::new();
+impl TrayHandle {
+    pub fn set_tooltip(&self, text: &str) {
+        if self.last_tooltip.borrow().as_str() == text {
+            return;
+        }
+        let _ = self.icon.set_tooltip(Some(text));
+        *self.last_tooltip.borrow_mut() = text.to_string();
+    }
 
-pub fn create() -> Option<TrayIcon> {
+    pub fn set_launch_state(&self, enabled: bool, label: &str) {
+        let changed_enabled = self.last_launch_enabled.get() != enabled;
+        let changed_label = self.last_launch_label.borrow().as_str() != label;
+        if changed_enabled {
+            self.launch_item.set_enabled(enabled);
+            self.last_launch_enabled.set(enabled);
+        }
+        if changed_label {
+            self.launch_item.set_text(label);
+            *self.last_launch_label.borrow_mut() = label.to_string();
+        }
+    }
+}
+
+pub fn create() -> Option<TrayHandle> {
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 
     // 通知区的格子是系统写死的：100% 缩放 16px、125% 是 20px。
@@ -26,23 +58,41 @@ pub fn create() -> Option<TrayIcon> {
 
     let menu = Menu::new();
     let show = MenuItem::new("显示主界面", true, None);
+    let launch_label = "启动游戏";
+    let launch = MenuItem::new(launch_label, true, None);
     let quit = MenuItem::new("退出", true, None);
     let _ = menu.append_items(&[
         &show,
+        &launch,
         &PredefinedMenuItem::separator(),
         &quit,
     ]);
-    IDS.set(TrayIds(show.id().clone(), quit.id().clone())).ok();
 
-    TrayIconBuilder::new()
+    let show_id = show.id().clone();
+    let launch_id = launch.id().clone();
+    let quit_id = quit.id().clone();
+
+    let tray_icon = TrayIconBuilder::new()
         .with_icon(icon)
         .with_tooltip("PetitPlanet FPS+")
         .with_menu(Box::new(menu))
         .build()
-        .ok()
+        .ok()?;
+
+    Some(TrayHandle {
+        icon: tray_icon,
+        show_id,
+        launch_id,
+        quit_id,
+        launch_item: launch,
+        last_launch_enabled: Cell::new(true),
+        last_launch_label: RefCell::new(launch_label.to_string()),
+        last_tooltip: RefCell::new("PetitPlanet FPS+".to_string()),
+    })
 }
 
-pub fn menu_ids() -> (muda::MenuId, muda::MenuId) {
-    let ids = IDS.get().expect("tray not created");
-    (ids.0.clone(), ids.1.clone())
+pub fn set_tooltip(tray: Option<&TrayHandle>, text: &str) {
+    if let Some(t) = tray {
+        t.set_tooltip(text);
+    }
 }

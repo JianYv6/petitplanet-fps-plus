@@ -72,6 +72,42 @@ component Chip inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// 圆角拨动开关：用于设置面板中的布尔选项
+component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    background: checked ? Theme.accent : (ta.has-hover ? Theme.hover : Theme.glass);
+    border-width: 1px;
+    border-color: checked ? transparent : Theme.card-border;
+    animate background { duration: 150ms; easing: ease-out; }
+    animate border-color { duration: 150ms; }
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        background: white;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: rgba(0, 0, 0, 0.18);
+        drop-shadow-offset-y: 1px;
+        animate x { duration: 160ms; easing: ease-out; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
 // 页脚小图标按钮：GitHub / B 站
 // 图形用 24×24 的官方 logo 路径描述，再靠 path 的 viewbox 缩到 14px；
 // 点击区向外扩 4px，不参与布局，免得把页脚顶高
@@ -151,8 +187,19 @@ export component AppWindow inherits Window {
     in property <string> note;
     in property <int> target: 120;
     in property <bool> running;
+    in property <bool> launching: false;
     in property <bool> pulse;
     in-out property <string> custom-text;
+
+    // 设置面板与无感启动配置
+    in-out property <bool> settings-open: false;
+    in-out property <bool> auto-start: false;
+    in-out property <bool> auto-minimize: true;
+    in-out property <bool> minimize-on-launch: false;
+    in-out property <bool> auto-exit: false;
+    in-out property <string> game-path: "";
+    in-out property <string> settings-tip: "";
+    in-out property <bool> settings-tip-error: false;
 
     // 流动彩光的位置、呼吸缩放与强度（0..1，由 Rust 侧按时间驱动）
     in property <float> g1x: 0.3;
@@ -179,10 +226,15 @@ export component AppWindow inherits Window {
 
     callback close-requested();
     callback toggle-run();
+    callback launch-game();
     callback preset(int);
     callback apply-custom(string);
     callback slider-changed(float);
     callback open-url(string);
+    callback open-settings();
+    callback save-settings(bool, bool, bool, bool, string);
+    callback browse-game-path();
+    callback detect-game-path();
 
     // 未缩放的设计尺寸，整体用 transform-scale 放大后居中
     content := Rectangle {
@@ -451,46 +503,110 @@ export component AppWindow inherits Window {
 
                     Rectangle { vertical-stretch: 1; }
 
-                    // 主按钮
-                    Rectangle {
-                        height: 48px;
-                        border-radius: 12px;
-                        background: running
-                            ? (main-ta.has-hover ? rgba(224, 90, 90, 0.96) : rgba(224, 90, 90, 0.88))
-                            : (main-ta.has-hover ? #2A77F5 : Theme.accent);
-                        drop-shadow-blur: main-ta.has-hover ? 22px : 12px;
-                        drop-shadow-color: running ? rgba(224, 90, 90, 0.35) : rgba(76, 141, 255, 0.35);
-                        drop-shadow-offset-y: 4px;
-                        animate drop-shadow-blur { duration: 160ms; }
-                        HorizontalLayout {
-                            alignment: center;
-                            spacing: 8px;
-                            y: (parent.height - 15px) / 2;
-                            height: 15px;
-                            if !running: Path {
-                                width: 12px; height: 13px;
-                                fill: white;
-                                MoveTo { x: 0; y: 0; }
-                                LineTo { x: 12; y: 6.5; }
-                                LineTo { x: 0; y: 13; }
-                                Close {}
+                    // 主按钮区：启动游戏 + 开始/停止解锁
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        // 启动游戏按钮
+                        Rectangle {
+                            width: 176px;
+                            height: 48px;
+                            border-radius: 12px;
+                            opacity: root.launching ? 0.65 : (root.state != 0 ? 0.55 : 1.0);
+                            background: (root.state == 0 && !root.launching && launch-ta.has-hover)
+                                ? Theme.accent
+                                : Theme.glass;
+                            border-width: 1px;
+                            border-color: (root.state == 0 && !root.launching && launch-ta.has-hover)
+                                ? transparent
+                                : Theme.card-border;
+                            animate background { duration: 140ms; }
+                            animate border-color { duration: 140ms; }
+                            animate opacity { duration: 140ms; }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 8px;
+                                y: (parent.height - 15px) / 2;
+                                height: 15px;
+
+                                if root.state == 0 && !root.launching: Path {
+                                    width: 11px; height: 12px;
+                                    y: 1.5px;
+                                    fill: launch-ta.has-hover ? white : Theme.accent;
+                                    animate fill { duration: 140ms; }
+                                    MoveTo { x: 0; y: 0; }
+                                    LineTo { x: 11; y: 6; }
+                                    LineTo { x: 0; y: 12; }
+                                    Close {}
+                                }
+                                if root.state != 0 && !root.launching: Rectangle {
+                                    width: 8px; height: 8px;
+                                    y: 3.5px;
+                                    border-radius: 4px;
+                                    background: Theme.ok;
+                                }
+                                Text {
+                                    text: root.launching ? "正在启动..." : (root.state != 0 ? "游戏已启动" : "启动游戏");
+                                    font-family: "MiSans Demibold";
+                                    font-size: 15px;
+                                    color: (root.state == 0 && !root.launching && launch-ta.has-hover)
+                                        ? white
+                                        : Theme.text;
+                                    vertical-alignment: center;
+                                    animate color { duration: 140ms; }
+                                }
                             }
-                            if running: Rectangle {
-                                width: 11px; height: 11px;
-                                y: 1px;
-                                background: white;
-                            }
-                            Text {
-                                text: running ? "停止解锁" : "开始解锁";
-                                font-family: "MiSans Demibold";
-                                font-size: 15px;
-                                color: white;
-                                vertical-alignment: center;
+
+                            launch-ta := TouchArea {
+                                enabled: root.state == 0 && !root.launching;
+                                mouse-cursor: self.enabled ? pointer : default;
+                                clicked => { root.launch-game(); }
                             }
                         }
-                        main-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.toggle-run(); }
+
+                        // 开始/停止解锁主按钮
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 48px;
+                            border-radius: 12px;
+                            background: running
+                                ? (main-ta.has-hover ? rgba(224, 90, 90, 0.96) : rgba(224, 90, 90, 0.88))
+                                : (main-ta.has-hover ? #2A77F5 : Theme.accent);
+                            drop-shadow-blur: main-ta.has-hover ? 22px : 12px;
+                            drop-shadow-color: running ? rgba(224, 90, 90, 0.35) : rgba(76, 141, 255, 0.35);
+                            drop-shadow-offset-y: 4px;
+                            animate drop-shadow-blur { duration: 160ms; }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 8px;
+                                y: (parent.height - 15px) / 2;
+                                height: 15px;
+                                if !running: Path {
+                                    width: 12px; height: 13px;
+                                    fill: white;
+                                    MoveTo { x: 0; y: 0; }
+                                    LineTo { x: 12; y: 6.5; }
+                                    LineTo { x: 0; y: 13; }
+                                    Close {}
+                                }
+                                if running: Rectangle {
+                                    width: 11px; height: 11px;
+                                    y: 1px;
+                                    background: white;
+                                }
+                                Text {
+                                    text: running ? "停止解锁" : "开始解锁";
+                                    font-family: "MiSans Demibold";
+                                    font-size: 15px;
+                                    color: white;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            main-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-run(); }
+                            }
                         }
                     }
 
@@ -516,6 +632,28 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
 
+                        Rectangle { width: 6px; }
+                        Rectangle {
+                            width: 44px;
+                            height: 20px;
+                            border-radius: 10px;
+                            background: settings-btn-ta.has-hover ? Theme.hover : Theme.glass;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            animate background { duration: 140ms; }
+                            Text {
+                                text: "设置";
+                                font-size: 11px;
+                                color: settings-btn-ta.has-hover ? Theme.accent : Theme.text-sub;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            settings-btn-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-settings(); }
+                            }
+                        }
+
                         Rectangle { horizontal-stretch: 1; }
 
                         Text {
@@ -523,6 +661,342 @@ export component AppWindow inherits Window {
                             font-size: 11px;
                             color: Theme.text-weak;
                             vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── 设置浮层：无感启动游戏配置 ──
+        if root.settings-open: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: rgba(10, 14, 22, 0.36);
+
+            // 点击遮罩关闭
+            TouchArea {
+                clicked => {
+                    root.settings-open = false;
+                }
+            }
+
+            Rectangle {
+                width: 520px;
+                height: 470px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2 + 6px;
+                border-radius: 16px;
+                background: Theme.dark ? rgba(28, 34, 46, 0.94) : rgba(255, 255, 255, 0.94);
+                border-width: 1px;
+                border-color: Theme.card-border;
+                drop-shadow-blur: 28px;
+                drop-shadow-color: rgba(10, 18, 38, 0.24);
+                drop-shadow-offset-y: 10px;
+
+                // 吞掉卡片内点击，防止穿透关闭
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 13px;
+
+                    // 标题行
+                    HorizontalLayout {
+                        Text {
+                            text: "无感启动设置";
+                            font-family: "MiSans Demibold";
+                            font-size: 17px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 8px;
+                            background: close-set-ta.has-hover ? Theme.hover : transparent;
+                            Text {
+                                text: "✕";
+                                font-size: 13px;
+                                color: Theme.text-sub;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            close-set-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.settings-open = false; }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.divider; }
+
+                    // 开关 1：自动启动游戏并解锁帧率
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "自动启动游戏并解锁帧率";
+                                font-family: "MiSans Demibold";
+                                font-size: 13px;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "启动本软件时自动拉起游戏并应用当前目标帧率（默认关闭）";
+                                font-size: 11px;
+                                color: Theme.text-weak;
+                            }
+                        }
+                        Rectangle {
+                            width: 44px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            ToggleSwitch {
+                                checked <=> root.auto-start;
+                            }
+                        }
+                    }
+
+                    // 开关 2：完成后最小化到系统托盘
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "自动启动后最小化到托盘";
+                                font-family: "MiSans Demibold";
+                                font-size: 13px;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "开启后静默启动并常驻托盘，不弹出主窗口";
+                                font-size: 11px;
+                                color: Theme.text-weak;
+                            }
+                        }
+                        Rectangle {
+                            width: 44px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            ToggleSwitch {
+                                checked <=> root.auto-minimize;
+                            }
+                        }
+                    }
+
+                    // 开关 3：启动游戏后最小化到托盘
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "启动游戏后最小化到托盘";
+                                font-family: "MiSans Demibold";
+                                font-size: 13px;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "从主界面启动游戏后自动最小化到托盘（默认关闭）";
+                                font-size: 11px;
+                                color: Theme.text-weak;
+                            }
+                        }
+                        Rectangle {
+                            width: 44px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            ToggleSwitch {
+                                checked <=> root.minimize-on-launch;
+                            }
+                        }
+                    }
+
+                    // 开关 4：关闭游戏后自动退出
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "关闭游戏后自动退出";
+                                font-family: "MiSans Demibold";
+                                font-size: 13px;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "检测到游戏关闭后自动退出，不常驻托盘（默认关闭）";
+                                font-size: 11px;
+                                color: Theme.text-weak;
+                            }
+                        }
+                        Rectangle {
+                            width: 44px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            ToggleSwitch {
+                                checked <=> root.auto-exit;
+                            }
+                        }
+                    }
+
+                    // 游戏路径
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "游戏路径";
+                            font-family: "MiSans Demibold";
+                            font-size: 13px;
+                            color: Theme.text;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 36px;
+                                border-radius: 10px;
+                                background: Theme.glass;
+                                border-width: 1px;
+                                border-color: path-input.has-focus ? Theme.accent : Theme.card-border;
+                                clip: true;
+                                animate border-color { duration: 140ms; }
+
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    height: parent.height;
+                                    text: "例如 D:\\Games\\PetitPlanet\\PetitPlanet.exe";
+                                    font-size: 12px;
+                                    color: Theme.text-weak;
+                                    vertical-alignment: center;
+                                    visible: path-input.text == "";
+                                }
+                                path-scroll := Rectangle {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    height: parent.height;
+                                    clip: true;
+
+                                    path-input := TextInput {
+                                        x: 0px;
+                                        width: max(parent.width, self.preferred-width + 4px);
+                                        height: parent.height;
+                                        text <=> root.game-path;
+                                        font-size: 12px;
+                                        color: Theme.text;
+                                        single-line: true;
+                                        vertical-alignment: center;
+                                        cursor-position-changed(pos) => {
+                                            if (self.x + pos.x > path-scroll.width - 4px) {
+                                                self.x = path-scroll.width - 4px - pos.x;
+                                            } else if (self.x + pos.x < 0px) {
+                                                self.x = -pos.x;
+                                            }
+                                        }
+                                        edited => {
+                                            if (self.x < min(0px, path-scroll.width - self.preferred-width - 4px)) {
+                                                self.x = min(0px, path-scroll.width - self.preferred-width - 4px);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                width: 58px;
+                                height: 36px;
+                                border-radius: 10px;
+                                background: detect-ta.has-hover ? Theme.hover : Theme.glass;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+                                Text {
+                                    text: "检测";
+                                    font-size: 13px;
+                                    color: Theme.text-sub;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                detect-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.detect-game-path(); }
+                                }
+                            }
+                            Rectangle {
+                                width: 62px;
+                                height: 36px;
+                                border-radius: 10px;
+                                background: browse-ta.has-hover ? Theme.hover : Theme.glass;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+                                Text {
+                                    text: "浏览";
+                                    font-size: 13px;
+                                    color: Theme.text-sub;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                browse-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.browse-game-path(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // 提示信息
+                    if root.settings-tip != "": Text {
+                        text: root.settings-tip;
+                        font-size: 11px;
+                        color: root.settings-tip-error ? Theme.danger : Theme.ok;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    // 底部操作按钮
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 76px;
+                            height: 36px;
+                            border-radius: 10px;
+                            background: cancel-ta.has-hover ? Theme.hover : Theme.glass;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            Text {
+                                text: "取消";
+                                font-size: 13px;
+                                color: Theme.text-sub;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            cancel-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.settings-open = false; }
+                            }
+                        }
+                        Rectangle {
+                            width: 96px;
+                            height: 36px;
+                            border-radius: 10px;
+                            background: save-ta.has-hover ? #2A77F5 : Theme.accent;
+                            Text {
+                                text: "保存设置";
+                                font-family: "MiSans Demibold";
+                                font-size: 13px;
+                                color: white;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            save-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.save-settings(root.auto-start, root.auto-minimize, root.minimize-on-launch, root.auto-exit, root.game-path);
+                                }
+                            }
                         }
                     }
                 }
