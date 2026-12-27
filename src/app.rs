@@ -46,9 +46,15 @@ struct AppContext {
     win11: bool,
     anim_pulse: Rc<Timer>,
     anim_glow: Rc<Timer>,
+    instance_guard: Rc<platform::SingleInstanceGuard>,
 }
 
 pub fn run() {
+    let Some(instance_guard) = platform::SingleInstanceGuard::acquire() else {
+        return;
+    };
+    let instance_guard = Rc::new(instance_guard);
+
     let dark = platform::is_system_dark_mode();
     let win11 = crate::sys_info::is_win11();
     let ui_scale = compute_ui_scale();
@@ -143,7 +149,7 @@ pub fn run() {
     // ---- 引擎通道 ----
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     let (status_tx, status_rx) = mpsc::channel::<Status>();
-    engine::writer::spawn(cmd_rx, status_tx);
+    let engine_handle = engine::writer::spawn(cmd_rx, status_tx);
     cmd_tx.send(Command::SetTarget(initial_target)).ok();
 
     // ---- 托盘 ----
@@ -175,6 +181,7 @@ pub fn run() {
         win11,
         anim_pulse: Rc::clone(&anim_pulse),
         anim_glow: Rc::clone(&anim_glow),
+        instance_guard: Rc::clone(&instance_guard),
     };
     if initial_cfg.auto_start {
         trigger_launch_game(LaunchSource::Auto, &ui, &ctx);
@@ -536,6 +543,12 @@ pub fn run() {
                 exit_confirm_ticks.set(0);
             }
 
+            // 已有实例被重复启动时，唤醒当前实例主界面
+            if ctx.instance_guard.take_activation() {
+                show_window(&u, &ctx);
+                resume_animation(&ctx.anim_pulse, &ctx.anim_glow);
+            }
+
             // 托盘事件
             while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
                 if let tray_icon::TrayIconEvent::Click {
@@ -678,6 +691,7 @@ pub fn run() {
 
     slint::run_event_loop_until_quit().expect("event loop");
     cmd_tx.send(Command::Quit).ok();
+    let _ = engine_handle.join();
     drop(tray_ref);
 }
 
@@ -1254,8 +1268,13 @@ fn show_window(ui: &AppWindow, ctx: &AppContext) {
         }
     }
     if hwnd != 0 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_SHOW};
         unsafe {
-            ShowWindow(hwnd as _, SW_RESTORE);
+            if IsWindowVisible(hwnd as _) == 0 || IsIconic(hwnd as _) != 0 {
+                ShowWindow(hwnd as _, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd as _, SW_SHOW);
+            }
             SetForegroundWindow(hwnd as _);
         }
     }

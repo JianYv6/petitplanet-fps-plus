@@ -1,12 +1,15 @@
 //! 配置文件读写（零外部依赖的极简 key=value 格式）。
-//! 配置文件保存在游戏 exe 所在目录（PetitPlanetFPS+.ini，避开游戏官方 config.ini），
-//! 关闭事件日志落盘，exe 同目录不产生任何 ini/log 文件；默认帧率为 120。
+//! 配置文件保存在 Windows 标准应用配置目录（`%APPDATA%\PetitPlanetFPS+\config.ini`），
+//! 兼容并自动迁移旧版游戏目录下的 `PetitPlanetFPS+.ini`，不生成任何 .log 文件；默认帧率为 120。
 
 use std::path::{Path, PathBuf};
 
 use crate::engine::{FPS_MAX, FPS_MIN};
 
-const CONFIG_FILE_NAME: &str = "PetitPlanetFPS+.ini";
+const APP_CONFIG_DIR_NAME: &str = "PetitPlanetFPS+";
+const CONFIG_FILE_NAME: &str = "config.ini";
+#[cfg(target_os = "windows")]
+const LEGACY_CONFIG_FILE_NAME: &str = "PetitPlanetFPS+.ini";
 
 /// 软件持久化配置。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,38 +41,81 @@ impl Default for Config {
     }
 }
 
-/// 解析游戏 exe 所在目录作为配置目录（优先正在运行的游戏进程，其次 HYP 注册表等自动检测）。
-fn game_config_dir() -> Option<PathBuf> {
-    let exe = crate::engine::process::detect_game_path()?;
-    let dir = Path::new(&exe).parent()?.to_path_buf();
-    if dir.is_dir() {
-        Some(dir)
-    } else {
-        None
-    }
+fn non_empty_path(p: Option<PathBuf>) -> Option<PathBuf> {
+    p.filter(|path| !path.as_os_str().is_empty())
 }
 
-/// 配置文件路径：游戏目录下的 PetitPlanetFPS+.ini；找不到游戏目录时返回 None。
+fn resolve_config_path_from(
+    appdata: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+    userprofile: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let base = non_empty_path(appdata)
+        .or_else(|| non_empty_path(local_appdata))
+        .or_else(|| non_empty_path(userprofile).map(|p| p.join("AppData").join("Roaming")))?;
+    Some(base.join(APP_CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// 配置文件路径：`%APPDATA%\PetitPlanetFPS+\config.ini`（依次回退 `%LOCALAPPDATA%` 与 `%USERPROFILE%\AppData\Roaming`）。
 pub fn config_path() -> Option<PathBuf> {
-    game_config_dir().map(|dir| dir.join(CONFIG_FILE_NAME))
+    resolve_config_path_from(
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+    )
 }
 
-/// 读取配置；文件不存在或解析失败时返回默认值（默认 120 帧），绝不阻塞启动。
-pub fn load() -> Config {
-    if let Some(path) = config_path() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
+#[cfg(target_os = "windows")]
+fn legacy_game_config_path() -> Option<PathBuf> {
+    let exe = crate::engine::process::detect_game_path()?;
+    let dir = Path::new(&exe).parent()?;
+    Some(dir.join(LEGACY_CONFIG_FILE_NAME))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn legacy_game_config_path() -> Option<PathBuf> {
+    None
+}
+
+fn save_to_path(path: &Path, cfg: &Config) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serialize(cfg))
+}
+
+fn load_with_legacy(primary: Option<&Path>, legacy: Option<&Path>) -> Config {
+    if let Some(path) = primary {
+        if let Ok(text) = std::fs::read_to_string(path) {
             return parse(&text);
+        }
+    }
+    if let Some(legacy_path) = legacy {
+        if let Ok(text) = std::fs::read_to_string(legacy_path) {
+            let cfg = parse(&text);
+            if let Some(path) = primary {
+                let _ = save_to_path(path, &cfg);
+            }
+            return cfg;
         }
     }
     Config::default()
 }
 
-/// 保存配置到游戏目录；若找不到游戏目录则仅本次内存生效，绝不写入 exe 所在目录。
+/// 读取配置；若新目录暂无配置则尝试从旧版游戏目录配置迁移，失败时返回默认值（默认 120 帧）。
+pub fn load() -> Config {
+    load_with_legacy(config_path().as_deref(), legacy_game_config_path().as_deref())
+}
+
+/// 保存配置到 Windows 标准应用配置目录。
 pub fn save(cfg: &Config) -> std::io::Result<()> {
     let Some(path) = config_path() else {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "无法解析 Windows 应用配置目录",
+        ));
     };
-    std::fs::write(path, serialize(cfg))
+    save_to_path(&path, cfg)
 }
 
 /// 关闭事件日志落盘：保留函数签名以兼容原有调用点，不生成任何 .log 文件。
@@ -199,5 +245,93 @@ unknown_key = foo
         assert!(cfg.auto_exit);
         assert_eq!(cfg.target_fps, FPS_MAX);
         assert_eq!(cfg.game_path, "");
+    }
+
+    #[test]
+    fn resolves_windows_config_dir_priority() {
+        let p1 = resolve_config_path_from(
+            Some(PathBuf::from(r"C:\Users\Demo\AppData\Roaming")),
+            Some(PathBuf::from(r"C:\Users\Demo\AppData\Local")),
+            Some(PathBuf::from(r"C:\Users\Demo")),
+        );
+        assert_eq!(
+            p1,
+            Some(
+                PathBuf::from(r"C:\Users\Demo\AppData\Roaming")
+                    .join("PetitPlanetFPS+")
+                    .join("config.ini")
+            )
+        );
+
+        let p2 = resolve_config_path_from(
+            Some(PathBuf::new()),
+            Some(PathBuf::from(r"C:\Users\Demo\AppData\Local")),
+            Some(PathBuf::from(r"C:\Users\Demo")),
+        );
+        assert_eq!(
+            p2,
+            Some(
+                PathBuf::from(r"C:\Users\Demo\AppData\Local")
+                    .join("PetitPlanetFPS+")
+                    .join("config.ini")
+            )
+        );
+
+        let p3 = resolve_config_path_from(
+            None,
+            Some(PathBuf::new()),
+            Some(PathBuf::from(r"C:\Users\Demo")),
+        );
+        assert_eq!(
+            p3,
+            Some(
+                PathBuf::from(r"C:\Users\Demo")
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("PetitPlanetFPS+")
+                    .join("config.ini")
+            )
+        );
+
+        assert_eq!(resolve_config_path_from(None, None, None), None);
+    }
+
+    #[test]
+    fn save_creates_parent_dirs_and_migrates_legacy_config() {
+        let root = std::env::temp_dir().join(format!(
+            "petitplanet_fps_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let primary = root.join("Roaming").join("PetitPlanetFPS+").join("config.ini");
+        let legacy = root.join("Game").join("PetitPlanetFPS+.ini");
+
+        let legacy_cfg = Config {
+            game_path: r"D:\Games\PetitPlanet\PetitPlanet.exe".to_string(),
+            auto_start: true,
+            auto_minimize: false,
+            minimize_on_launch: true,
+            auto_exit: true,
+            target_fps: 144,
+        };
+        save_to_path(&legacy, &legacy_cfg).expect("write legacy config");
+
+        // 新路径不存在时自动读取旧路径并迁移到新路径
+        let loaded = load_with_legacy(Some(&primary), Some(&legacy));
+        assert_eq!(loaded, legacy_cfg);
+        assert!(primary.is_file());
+
+        // 更新新路径后优先读取新路径
+        let updated = Config {
+            target_fps: 240,
+            ..legacy_cfg
+        };
+        save_to_path(&primary, &updated).expect("update primary config");
+        assert_eq!(load_with_legacy(Some(&primary), Some(&legacy)), updated);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
