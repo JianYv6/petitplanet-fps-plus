@@ -109,14 +109,19 @@ pub fn setup_global_window_controls(
     });
 
     // 3. 绑定 UI 回调到 WindowFrame / 3. Bind UI callbacks to WindowFrame
+    let can_maximize = buttons.show_maximize;
     let f_max = frame.clone();
     controls.on_maximize(move || {
-        f_max.toggle_maximized();
+        if can_maximize {
+            f_max.toggle_maximized();
+        }
     });
 
     let f_dbl = frame.clone();
     controls.on_double_click(move || {
-        f_dbl.toggle_maximized();
+        if can_maximize {
+            f_dbl.toggle_maximized();
+        }
     });
 
     let f_close = frame.clone();
