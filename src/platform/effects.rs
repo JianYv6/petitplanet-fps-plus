@@ -44,3 +44,37 @@ pub fn apply_mica_effect<T: ComponentHandle + 'static>(
         println!("[Effects] CBT Hook 注入未生效，已直接降级为系统自适应纯色背景 / CBT Hook injection inactive, falling back to solid background");
     }
 }
+
+/// 整窗不透明度（40..100%）：Win32 分层窗口 LWA_ALPHA，Win10/Win11 均稳定。
+/// 100% 时摘掉 WS_EX_LAYERED，回到普通窗口（零合成开销、避免分层窗口的 DWM 怪癖）。
+/// Window-wide opacity via layered window alpha; removes WS_EX_LAYERED at 100%.
+pub fn set_window_opacity(hwnd: isize, percent: u32) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE,
+            LWA_ALPHA, WS_EX_LAYERED,
+        };
+        if hwnd == 0 {
+            return;
+        }
+        let h = hwnd as windows_sys::Win32::Foundation::HWND;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let layered = (ex as u32) & WS_EX_LAYERED != 0;
+        if percent >= 100 {
+            if layered {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            }
+            return;
+        }
+        if !layered {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+        }
+        let alpha = (percent.clamp(40, 100) * 255 / 100) as u8;
+        SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, percent);
+    }
+}

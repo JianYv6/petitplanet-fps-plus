@@ -26,6 +26,8 @@ pub struct Config {
     pub auto_exit: bool,
     /// 目标帧率上限（默认 120）。
     pub target_fps: u32,
+    /// 整窗不透明度百分比（40..100，默认 100 完全不透明）。
+    pub window_opacity: u32,
 }
 
 impl Default for Config {
@@ -37,6 +39,7 @@ impl Default for Config {
             minimize_on_launch: false,
             auto_exit: false,
             target_fps: 120,
+            window_opacity: 100,
         }
     }
 }
@@ -162,6 +165,11 @@ pub fn parse(text: &str) -> Config {
                     cfg.target_fps = fps.clamp(FPS_MIN, FPS_MAX);
                 }
             }
+            "window_opacity" => {
+                if let Ok(p) = val.parse::<u32>() {
+                    cfg.window_opacity = p.clamp(40, 100);
+                }
+            }
             _ => {}
         }
     }
@@ -177,13 +185,15 @@ auto_start={}\r\n\
 auto_minimize={}\r\n\
 minimize_on_launch={}\r\n\
 auto_exit={}\r\n\
-target_fps={}\r\n",
+target_fps={}\r\n\
+window_opacity={}\r\n",
         cfg.game_path.trim(),
         cfg.auto_start,
         cfg.auto_minimize,
         cfg.minimize_on_launch,
         cfg.auto_exit,
-        target
+        target,
+        cfg.window_opacity.clamp(40, 100)
     )
 }
 
@@ -219,6 +229,7 @@ mod tests {
             minimize_on_launch: true,
             auto_exit: true,
             target_fps: 165,
+            window_opacity: 75,
         };
         let text = serialize(&original);
         let parsed = parse(&text);
@@ -245,6 +256,17 @@ unknown_key = foo
         assert!(cfg.auto_exit);
         assert_eq!(cfg.target_fps, FPS_MAX);
         assert_eq!(cfg.game_path, "");
+    }
+
+    #[test]
+    fn opacity_defaults_and_clamps() {
+        assert_eq!(Config::default().window_opacity, 100);
+        assert_eq!(parse("window_opacity = 10\n").window_opacity, 40);
+        assert_eq!(parse("window_opacity = 999\n").window_opacity, 100);
+        assert_eq!(parse("window_opacity = abc\n").window_opacity, 100);
+        let mut cfg = Config::default();
+        cfg.window_opacity = 55;
+        assert_eq!(parse(&serialize(&cfg)).window_opacity, 55);
     }
 
     #[test]
@@ -316,6 +338,7 @@ unknown_key = foo
             minimize_on_launch: true,
             auto_exit: true,
             target_fps: 144,
+            window_opacity: 100,
         };
         save_to_path(&legacy, &legacy_cfg).expect("write legacy config");
 

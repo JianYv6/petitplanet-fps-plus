@@ -11,6 +11,7 @@ use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 use crate::config::{self, Config};
 use crate::engine::process::LaunchOutcome;
 use crate::engine::{self, Command, Method, State, Status, FPS_MAX, FPS_MIN};
+use crate::glass::{self, Background, Hover};
 use crate::platform::{
     self, CornerPreference, TitlebarButtons, WindowAttributes, WindowFrame,
 };
@@ -24,6 +25,154 @@ const BASE_H: f32 = 560.0;
 /// 界面刷新上限：30fps（每帧 33ms）。
 /// 流光动画本身按 dt 推进，降帧只减少采样密度，不改变漂移速度。
 const FRAME_MS: u64 = 33;
+
+/// 液态玻璃渲染状态：背景参数镜像 + 卡片 hover 弹簧 + 数字滚动/横震相位。
+/// 折射 tile 随 30fps 流光 tick 重算；滚动/横震由 16ms 小定时器驱动（约 60fps），
+/// 只在动效活跃时运行，结束即停。
+struct GlassState {
+    bg: Background,
+    static_dark: Option<bool>,
+    hover: f32,
+    hover_target: f32,
+    mx: f32,
+    my: f32,
+    mx_target: f32,
+    my_target: f32,
+    roll_t: f32,
+    roll_active: bool,
+    shake_t: f32,
+    shake_active: bool,
+    error_clear_at: Option<Instant>,
+}
+
+impl GlassState {
+    fn new(dark: bool) -> Self {
+        Self {
+            bg: Background::new(dark),
+            static_dark: None,
+            hover: 0.0,
+            hover_target: 0.0,
+            mx: -999.0,
+            my: -999.0,
+            mx_target: -999.0,
+            my_target: -999.0,
+            roll_t: 1.0,
+            roll_active: false,
+            shake_t: 1.0,
+            shake_active: false,
+            error_clear_at: None,
+        }
+    }
+}
+
+/// 把四团柔光的当前位置/色相写进 Slint（与流光 tick 共用）
+fn push_glow_props(ui: &AppWindow, out: &[(f32, f32, f32, f32); 4]) {
+    let dark = ui.global::<Theme>().get_dark();
+    let ga = if dark { 0.34 } else { 0.92 };
+    let ca = (ga * 255.0) as u8;
+    ui.set_g1t(aurora_color(out[0].0, ca));
+    ui.set_g2t(aurora_color(out[1].0, ca));
+    ui.set_g4t(aurora_color(out[3].0, ca));
+    ui.set_g1x(out[0].0);
+    ui.set_g1y(out[0].1);
+    ui.set_g1s(out[0].2);
+    ui.set_g1a(out[0].3);
+    ui.set_g2x(out[1].0);
+    ui.set_g2y(out[1].1);
+    ui.set_g2s(out[1].2);
+    ui.set_g2a(out[1].3);
+    ui.set_g3x(out[2].0);
+    ui.set_g3y(out[2].1);
+    ui.set_g3s(out[2].2);
+    ui.set_g3a(out[2].3);
+    ui.set_g4x(out[3].0);
+    ui.set_g4y(out[3].1);
+    ui.set_g4s(out[3].2);
+    ui.set_g4a(out[3].3);
+}
+
+/// 镜像背景参数 → 平滑 hover → CPU 折射渲染 → 推送 tile。
+/// 实色 tile（选中块/主按钮）不依赖背景位置，仅主题切换时重算。
+fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 4], dt: f32) {
+    let dark = ui.global::<Theme>().get_dark();
+    st.bg.dark = dark;
+    let ca = if dark { 0.34 } else { 0.92 };
+    for i in 0..4 {
+        let (x, y, s, a) = out[i];
+        let g = &mut st.bg.glows[i];
+        g.cx = x;
+        g.cy = y;
+        g.scale = s;
+        g.alpha = a;
+        if i == 2 {
+            // 第三团固定白光（Theme.glow-white）
+            g.rgb = (255.0, 255.0, 255.0);
+            g.tint_a = if dark { 0.10 } else { 0.52 };
+        } else {
+            let c = aurora_color(x, (ca * 255.0) as u8);
+            g.rgb = (c.red() as f32, c.green() as f32, c.blue() as f32);
+            g.tint_a = ca;
+        }
+    }
+    // hover 弹簧：指数平滑近似（~70ms 滞后 / 90ms 淡入淡出）
+    let k = 1.0 - (-dt / 0.07).exp();
+    st.mx += (st.mx_target - st.mx) * k;
+    st.my += (st.my_target - st.my) * k;
+    let kh = 1.0 - (-dt / 0.09).exp();
+    st.hover += (st.hover_target - st.hover) * kh;
+
+    if st.static_dark != Some(dark) {
+        let s = glass::render_static(&st.bg);
+        ui.set_chip_selected(s.chip_selected.clone());
+        ui.set_chip_selected_hover(s.chip_selected_hover.clone());
+        ui.set_launch_hover_tile(s.launch_hover.clone());
+        ui.set_main_tile(s.main.clone());
+        ui.set_main_hover_tile(s.main_hover.clone());
+        ui.set_main_run_tile(s.main_run.clone());
+        ui.set_main_run_hover_tile(s.main_run_hover.clone());
+        st.static_dark = Some(dark);
+    }
+
+    let t = glass::render_glass(&st.bg, Hover { amount: st.hover, mx: st.mx, my: st.my });
+    ui.set_card_tile(t.card);
+    ui.set_chip_tile_0(t.chip[0].clone());
+    ui.set_chip_tile_1(t.chip[1].clone());
+    ui.set_chip_tile_2(t.chip[2].clone());
+    ui.set_chip_tile_3(t.chip[3].clone());
+    ui.set_chip_tile_4(t.chip[4].clone());
+    ui.set_chip_hover_0(t.chip_hover[0].clone());
+    ui.set_chip_hover_1(t.chip_hover[1].clone());
+    ui.set_chip_hover_2(t.chip_hover[2].clone());
+    ui.set_chip_hover_3(t.chip_hover[3].clone());
+    ui.set_chip_hover_4(t.chip_hover[4].clone());
+    ui.set_input_tile(t.input);
+    ui.set_apply_tile(t.apply);
+    ui.set_apply_hover_tile(t.apply_hover);
+    ui.set_launch_tile(t.launch);
+    ui.set_settings_tile(t.settings);
+    ui.set_settings_hover_tile(t.settings_hover);
+}
+
+/// 目标帧率变更 + 数字滚轮动效（200ms 旧数上滑/新数下滑）
+fn set_target_rolled(
+    ui: &AppWindow,
+    gs: &Rc<RefCell<GlassState>>,
+    fx: &Rc<Timer>,
+    v: u32,
+) {
+    let old = ui.get_target();
+    if old != v as i32 {
+        {
+            let mut st = gs.borrow_mut();
+            st.roll_t = 0.0;
+            st.roll_active = true;
+        }
+        ui.set_roll_old(SharedString::from(old.to_string()));
+        ui.set_roll_p(0.0);
+        fx.restart();
+    }
+    ui.set_target(v as i32);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaunchSource {
@@ -106,6 +255,33 @@ pub fn run() {
     ui.set_minimize_on_launch(initial_cfg.minimize_on_launch);
     ui.set_auto_exit(initial_cfg.auto_exit);
     ui.set_game_path(SharedString::from(initial_cfg.game_path.as_str()));
+    ui.set_window_opacity(initial_cfg.window_opacity.clamp(40, 100) as i32);
+
+    // ---- 液态玻璃：渲染状态 + 动效小定时器 + 流光初值（首帧即有 tile）----
+    let glass_state = Rc::new(RefCell::new(GlassState::new(dark)));
+    let anim_fx = Rc::new(Timer::default());
+    let mut rng = Lcg::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15),
+    );
+    // 开局四团分别持 0°/45°/90°/135°，之后每重生一团就顺延 45°
+    let mut next_dir: u8 = 4;
+    let mut glows = [
+        Drift::new(0.10, 0.30, 1100.0, 0, &mut rng),
+        Drift::new(0.36, 0.62, 960.0, 1, &mut rng),
+        Drift::new(0.62, 0.44, 840.0, 2, &mut rng),
+        Drift::new(0.86, 0.72, 1040.0, 3, &mut rng),
+    ];
+    {
+        let mut out0 = [(0.0f32, 0.0f32, 1.0f32, 0.0f32); 4];
+        for (i, g) in glows.iter().enumerate() {
+            out0[i] = g.sample(0.0);
+        }
+        push_glow_props(&ui, &out0);
+        sync_glass(&ui, &mut glass_state.borrow_mut(), &out0, FRAME_MS as f32 / 1000.0);
+    }
 
     let controls = ui.global::<WindowControls>();
     controls.set_ui_scale(ui_scale);
@@ -145,6 +321,8 @@ pub fn run() {
             frame.apply_to_hwnd(h);
             ui.set_is_backdrop_active(win11);
         }
+        // 整窗透明度（分层窗口）：启动即按配置生效
+        platform::set_window_opacity(hwnd_cell.load(Ordering::SeqCst), initial_cfg.window_opacity);
     }
 
     // ---- 引擎通道 ----
@@ -255,12 +433,14 @@ pub fn run() {
         let cmd_tx = cmd_tx.clone();
         let weak = ui.as_weak();
         let cfg_cell = Rc::clone(&cfg_cell);
+        let gs = Rc::clone(&glass_state);
+        let fx = Rc::clone(&anim_fx);
         ui.on_preset(move |v| {
             let v = (v as u32).clamp(FPS_MIN, FPS_MAX);
             cmd_tx.send(Command::SetTarget(v)).ok();
             save_target_fps(&cfg_cell, v);
             if let Some(u) = weak.upgrade() {
-                u.set_target(v as i32);
+                set_target_rolled(&u, &gs, &fx, v);
             }
         });
     }
@@ -281,6 +461,8 @@ pub fn run() {
         let cmd_tx = cmd_tx.clone();
         let weak = ui.as_weak();
         let cfg_cell = Rc::clone(&cfg_cell);
+        let gs = Rc::clone(&glass_state);
+        let fx = Rc::clone(&anim_fx);
         ui.on_apply_custom(move |text| {
             let Some(u) = weak.upgrade() else { return };
             // 空白处点击也会走到这里；空输入就当没发生过，别把框里塞上数字
@@ -292,11 +474,21 @@ pub fn run() {
                 Ok(v) if (FPS_MIN..=FPS_MAX).contains(&v) => {
                     cmd_tx.send(Command::SetTarget(v)).ok();
                     save_target_fps(&cfg_cell, v);
-                    u.set_target(v as i32);
+                    set_target_rolled(&u, &gs, &fx, v);
                     u.set_custom_text(SharedString::from(""));
+                    u.set_input_error(false);
+                    gs.borrow_mut().error_clear_at = None;
                 }
                 _ => {
-                    u.set_custom_text(SharedString::from(format!("{}", u.get_target())));
+                    // 非法输入：琥珀描边 + ±4px 衰减横震 3 次（320ms）+ 提示 2s 自动消退
+                    {
+                        let mut st = gs.borrow_mut();
+                        st.shake_t = 0.0;
+                        st.shake_active = true;
+                        st.error_clear_at = Some(Instant::now() + Duration::from_millis(2000));
+                    }
+                    u.set_input_error(true);
+                    fx.restart();
                 }
             }
         });
@@ -633,23 +825,11 @@ pub fn run() {
     }
 
     // ---- 流动彩光：四团柔光按 45° 递进的方位依次穿过画面，出画即换下一个方位 ----
+    // rng / next_dir / glows 已在窗口创建前初始化（首帧折射需要初值），此处直接续用。
     let glow = Rc::clone(&anim_glow);
     {
         let weak = ui.as_weak();
-        let mut rng = Lcg::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9E37_79B9_7F4A_7C15),
-        );
-        // 开局四团分别持 0°/45°/90°/135°，之后每重生一团就顺延 45°
-        let mut next_dir: u8 = 4;
-        let mut glows = [
-            Drift::new(0.10, 0.30, 1100.0, 0, &mut rng),
-            Drift::new(0.36, 0.62, 960.0, 1, &mut rng),
-            Drift::new(0.62, 0.44, 840.0, 2, &mut rng),
-            Drift::new(0.86, 0.72, 1040.0, 3, &mut rng),
-        ];
+        let gs = Rc::clone(&glass_state);
         let mut last = Instant::now();
         let start = Instant::now();
         glow.start(TimerMode::Repeated, Duration::from_millis(FRAME_MS), move || {
@@ -666,28 +846,97 @@ pub fn run() {
             if let Some(u) = weak.upgrade() {
                 // 色相跟着光团的横坐标走：左粉 → 淡紫 → 右蓝。
                 // 光团一路向右漂的同时自己也在变色，所以任一时刻画面都是左暖右冷。
-                let ga = if u.global::<Theme>().get_dark() { 0.34 } else { 0.92 };
-                let ca = (ga * 255.0) as u8;
-                u.set_g1t(aurora_color(out[0].0, ca));
-                u.set_g2t(aurora_color(out[1].0, ca));
-                u.set_g4t(aurora_color(out[3].0, ca));
-                u.set_g1x(out[0].0);
-                u.set_g1y(out[0].1);
-                u.set_g1s(out[0].2);
-                u.set_g1a(out[0].3);
-                u.set_g2x(out[1].0);
-                u.set_g2y(out[1].1);
-                u.set_g2s(out[1].2);
-                u.set_g2a(out[1].3);
-                u.set_g3x(out[2].0);
-                u.set_g3y(out[2].1);
-                u.set_g3s(out[2].2);
-                u.set_g3a(out[2].3);
-                u.set_g4x(out[3].0);
-                u.set_g4y(out[3].1);
-                u.set_g4s(out[3].2);
-                u.set_g4a(out[3].3);
+                push_glow_props(&u, &out);
+                // 折射 tile 与流光同帧更新，玻璃里的背景与窗外背景严格同步
+                sync_glass(&u, &mut gs.borrow_mut(), &out, dt);
             }
+        });
+    }
+
+    // ---- 动效小定时器：数字滚轮 / 非法输入横震 / 错误提示自动消退（约 60fps，按需运行）----
+    {
+        let weak = ui.as_weak();
+        let gs = Rc::clone(&glass_state);
+        let fx = Rc::clone(&anim_fx);
+        anim_fx.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+            let Some(u) = weak.upgrade() else { return };
+            let mut st = gs.borrow_mut();
+            let mut busy = false;
+            if st.roll_active {
+                st.roll_t = (st.roll_t + 0.016 / 0.20).min(1.0);
+                let p = 1.0 - (1.0 - st.roll_t).powi(3);
+                u.set_roll_p(p);
+                if st.roll_t >= 1.0 {
+                    st.roll_active = false;
+                } else {
+                    busy = true;
+                }
+            }
+            if st.shake_active {
+                st.shake_t = (st.shake_t + 0.016 / 0.32).min(1.0);
+                let x = (st.shake_t * 3.0 * std::f32::consts::PI).sin() * 4.0 * (1.0 - st.shake_t);
+                u.set_shake_x(x);
+                if st.shake_t >= 1.0 {
+                    st.shake_active = false;
+                    u.set_shake_x(0.0);
+                } else {
+                    busy = true;
+                }
+            }
+            if let Some(at) = st.error_clear_at {
+                if Instant::now() >= at {
+                    u.set_input_error(false);
+                    st.error_clear_at = None;
+                } else {
+                    busy = true;
+                }
+            }
+            if !busy {
+                fx.stop();
+            }
+        });
+        anim_fx.stop();
+    }
+
+    // ---- 大卡片 hover：柔光斑弹簧跟随 + 近鼠标侧亮边/折射增强 ----
+    {
+        let gs = Rc::clone(&glass_state);
+        ui.on_card_hover_move(move |x, y| {
+            let mut st = gs.borrow_mut();
+            st.mx_target = x;
+            st.my_target = y;
+        });
+    }
+    {
+        let gs = Rc::clone(&glass_state);
+        ui.on_card_hover_changed(move |inside| {
+            gs.borrow_mut().hover_target = if inside { 1.0 } else { 0.0 };
+        });
+    }
+
+    // ---- 整窗透明度：实时生效 + 600ms 防抖自动保存 ----
+    {
+        let weak = ui.as_weak();
+        let cfg_cell = Rc::clone(&cfg_cell);
+        let hwnd_cell = Arc::clone(&hwnd_cell);
+        let save_timer = Rc::new(Timer::default());
+        {
+            let cfg_cell = Rc::clone(&cfg_cell);
+            save_timer.start(TimerMode::SingleShot, Duration::from_millis(600), move || {
+                let cfg = cfg_cell.borrow();
+                if let Err(err) = config::save(&cfg) {
+                    config::log_event(format!("保存窗口透明度失败：{err}"));
+                }
+            });
+            save_timer.stop();
+        }
+        ui.on_opacity_changed(move |v| {
+            let Some(u) = weak.upgrade() else { return };
+            let p = (v as u32).clamp(40, 100);
+            u.set_window_opacity(p as i32);
+            platform::set_window_opacity(hwnd_cell.load(Ordering::SeqCst), p);
+            cfg_cell.borrow_mut().window_opacity = p;
+            save_timer.restart();
         });
     }
 
@@ -1275,6 +1524,8 @@ fn show_window(ui: &AppWindow, ctx: &AppContext) {
         }
         drop(hook_guard);
         if hwnd != 0 {
+            // 静默启动后首次开窗：按配置补上整窗透明度
+            platform::set_window_opacity(hwnd, ctx.cfg_cell.borrow().window_opacity);
             unsafe {
                 SetForegroundWindow(hwnd as _);
             }

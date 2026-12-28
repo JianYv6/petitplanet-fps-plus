@@ -19,6 +19,6 @@ pub use attributes::{CornerPreference, WindowAttributes, is_system_dark_mode};
 pub use borderless::WindowFrame;
 pub use controls::{GlobalWindowControlsAdapter, TitlebarButtons, setup_global_window_controls};
 pub use display::center_component_on_active_monitor;
-pub use effects::apply_mica_effect;
+pub use effects::{apply_mica_effect, set_window_opacity};
 pub use hook::CbtHookGuard;
 pub use single_instance::SingleInstanceGuard;
