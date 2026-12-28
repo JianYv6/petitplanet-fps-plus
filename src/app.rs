@@ -46,9 +46,15 @@ struct AppContext {
     win11: bool,
     anim_pulse: Rc<Timer>,
     anim_glow: Rc<Timer>,
+    instance_guard: Rc<platform::SingleInstanceGuard>,
 }
 
 pub fn run() {
+    let Some(instance_guard) = platform::SingleInstanceGuard::acquire() else {
+        return;
+    };
+    let instance_guard = Rc::new(instance_guard);
+
     let dark = platform::is_system_dark_mode();
     let win11 = crate::sys_info::is_win11();
     let ui_scale = compute_ui_scale();
@@ -99,6 +105,7 @@ pub fn run() {
     ui.set_auto_minimize(initial_cfg.auto_minimize);
     ui.set_minimize_on_launch(initial_cfg.minimize_on_launch);
     ui.set_auto_exit(initial_cfg.auto_exit);
+    ui.set_close_to_tray(initial_cfg.close_to_tray);
     ui.set_game_path(SharedString::from(initial_cfg.game_path.as_str()));
 
     let controls = ui.global::<WindowControls>();
@@ -143,7 +150,7 @@ pub fn run() {
     // ---- 引擎通道 ----
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     let (status_tx, status_rx) = mpsc::channel::<Status>();
-    engine::writer::spawn(cmd_rx, status_tx);
+    let engine_handle = engine::writer::spawn(cmd_rx, status_tx);
     cmd_tx.send(Command::SetTarget(initial_target)).ok();
 
     // ---- 托盘 ----
@@ -175,45 +182,43 @@ pub fn run() {
         win11,
         anim_pulse: Rc::clone(&anim_pulse),
         anim_glow: Rc::clone(&anim_glow),
+        instance_guard: Rc::clone(&instance_guard),
     };
     if initial_cfg.auto_start {
         trigger_launch_game(LaunchSource::Auto, &ui, &ctx);
     }
 
-    // ---- 关闭：直接退出（只有最小化才收进托盘）----
+    // ---- 关闭：按配置决定收进系统托盘（默认）或直接退出 ----
     {
-        let cmd_tx = cmd_tx.clone();
+        let ctx = ctx.clone();
         controls.on_close(move || {
-            cmd_tx.send(Command::Quit).ok();
-            slint::quit_event_loop().ok();
+            let _ = handle_close_request(&ctx);
         });
     }
-    // Alt+F4 / 系统关闭请求，同样直接退出
+    // Alt+F4 / 系统关闭请求，同样遵循关闭行为配置
     {
-        let cmd_tx = cmd_tx.clone();
+        let ctx = ctx.clone();
         ui.on_close_requested(move || {
-            cmd_tx.send(Command::Quit).ok();
-            slint::quit_event_loop().ok();
+            let _ = handle_close_request(&ctx);
         });
     }
-    // run_event_loop_until_quit 下确保系统级关闭请求也能彻底退出进程
+    // run_event_loop_until_quit 下确保系统级关闭请求按配置收进托盘或彻底退出
     {
-        let cmd_tx = cmd_tx.clone();
+        let ctx = ctx.clone();
         ui.window().on_close_requested(move || {
-            cmd_tx.send(Command::Quit).ok();
-            slint::quit_event_loop().ok();
-            slint::CloseRequestResponse::HideWindow
+            if handle_close_request(&ctx) {
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
+                slint::CloseRequestResponse::HideWindow
+            }
         });
     }
 
-    // ---- 最小化：不进任务栏，直接收进托盘 ----
-    // 注意：这里只能做原生 SW_HIDE，不能调 Slint 的 window().hide()。
-    // Slint 在最后一个窗口不可见时会结束事件循环，进程会跟着退出（实测确实如此）。
-    // 原生隐藏对 Slint 是透明的，事件循环照常跑，托盘还能把窗口叫回来。
+    // ---- 最小化：标准最小化到任务栏并暂停动画 ----
     {
         let ctx = ctx.clone();
         controls.on_minimize(move || {
-            hide_to_tray(&ctx);
+            minimize_to_taskbar(&ctx);
         });
     }
 
@@ -328,7 +333,7 @@ pub fn run() {
     {
         let weak = ui.as_weak();
         let cfg_cell = Rc::clone(&cfg_cell);
-        ui.on_save_settings(move |auto_start, auto_minimize, minimize_on_launch, auto_exit, game_path| {
+        ui.on_save_settings(move |auto_start, auto_minimize, minimize_on_launch, auto_exit, close_to_tray, game_path| {
             let Some(u) = weak.upgrade() else { return };
             let cleaned_path = game_path.trim().trim_matches('"').to_string();
             if auto_start && cleaned_path.is_empty() {
@@ -349,13 +354,14 @@ pub fn run() {
             cfg.auto_minimize = auto_minimize;
             cfg.minimize_on_launch = minimize_on_launch;
             cfg.auto_exit = auto_exit;
+            cfg.close_to_tray = close_to_tray;
             cfg.game_path = cleaned_path.clone();
             cfg.target_fps = (u.get_target() as u32).clamp(FPS_MIN, FPS_MAX);
             match config::save(&cfg) {
                 Ok(()) => {
                     config::log_event(format!(
-                        "保存设置：auto_start={} auto_minimize={} minimize_on_launch={} auto_exit={} game_path={:?} target_fps={}",
-                        cfg.auto_start, cfg.auto_minimize, cfg.minimize_on_launch, cfg.auto_exit, cfg.game_path, cfg.target_fps
+                        "保存设置：auto_start={} auto_minimize={} minimize_on_launch={} auto_exit={} close_to_tray={} game_path={:?} target_fps={}",
+                        cfg.auto_start, cfg.auto_minimize, cfg.minimize_on_launch, cfg.auto_exit, cfg.close_to_tray, cfg.game_path, cfg.target_fps
                     ));
                     u.set_game_path(SharedString::from(cleaned_path));
                     if !u.get_settings_tip_error() {
@@ -536,6 +542,12 @@ pub fn run() {
                 exit_confirm_ticks.set(0);
             }
 
+            // 已有实例被重复启动时，唤醒当前实例主界面
+            if ctx.instance_guard.take_activation() {
+                show_window(&u, &ctx);
+                resume_animation(&ctx.anim_pulse, &ctx.anim_glow);
+            }
+
             // 托盘事件
             while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
                 if let tray_icon::TrayIconEvent::Click {
@@ -562,15 +574,16 @@ pub fn run() {
                 }
             }
 
-            // 动画与真实可见性对账：仅在主窗口已创建后按 IsWindowVisible 启停，
-            // 未创建前始终保持停止，避免后台空转。
+            // 动画与真实可见性对账：仅在主窗口已创建且既可见又未最小化时运行，
+            // 隐藏进托盘或最小化到任务栏时暂停动画，避免后台空转。
             if ctx.window_shown.get() {
                 let hwnd = ctx.hwnd_cell.load(Ordering::SeqCst);
                 if hwnd != 0 {
-                    let visible = unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _)
-                    } != 0;
-                    if visible {
+                    let (visible, iconic) = unsafe {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+                        (IsWindowVisible(hwnd as _) != 0, IsIconic(hwnd as _) != 0)
+                    };
+                    if visible && !iconic {
                         resume_animation(&ctx.anim_pulse, &ctx.anim_glow);
                     } else {
                         ctx.anim_pulse.stop();
@@ -678,6 +691,7 @@ pub fn run() {
 
     slint::run_event_loop_until_quit().expect("event loop");
     cmd_tx.send(Command::Quit).ok();
+    let _ = engine_handle.join();
     drop(tray_ref);
 }
 
@@ -701,6 +715,7 @@ fn open_settings_panel(
     u.set_auto_minimize(cfg.auto_minimize);
     u.set_minimize_on_launch(cfg.minimize_on_launch);
     u.set_auto_exit(cfg.auto_exit);
+    u.set_close_to_tray(cfg.close_to_tray);
     if let Some((msg, is_err)) = tip_override {
         u.set_game_path(SharedString::from(cfg.game_path.as_str()));
         u.set_settings_tip(SharedString::from(msg));
@@ -1155,8 +1170,20 @@ fn open_in_browser(url: &str) {
     log(format!("open-url: {url}"));
 }
 
-/// 将主窗口原生隐藏进系统托盘并停止动画（不能调 Slint 的 window().hide()）。
-fn hide_to_tray(ctx: &AppContext) {
+/// 处理主窗口关闭请求：返回 `true` 表示已收进托盘，`false` 表示退出程序。
+fn handle_close_request(ctx: &AppContext) -> bool {
+    if ctx.cfg_cell.borrow().close_to_tray {
+        hide_to_tray(ctx);
+        true
+    } else {
+        ctx.cmd_tx.send(Command::Quit).ok();
+        slint::quit_event_loop().ok();
+        false
+    }
+}
+
+/// 查找主窗口 HWND、暂停动画并执行原生 ShowWindow 命令（避免 Slint 隐藏最后一个窗口后直接退出事件循环）。
+fn apply_window_show_cmd(ctx: &AppContext, cmd: i32, log_label: &str) {
     let mut hwnd = ctx.hwnd_cell.load(Ordering::SeqCst);
     if hwnd == 0 {
         hwnd = find_own_hwnd();
@@ -1167,16 +1194,31 @@ fn hide_to_tray(ctx: &AppContext) {
     if hwnd != 0 {
         ctx.anim_pulse.stop();
         ctx.anim_glow.stop();
-        log("minimize: 收进托盘（动画已停）");
+        log(log_label);
         unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                hwnd as _,
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-            );
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd as _, cmd);
         }
     } else {
-        log("minimize: 找不到 hwnd，动画未停");
+        log("window action: 找不到 hwnd，动画未停");
     }
+}
+
+/// 将主窗口原生隐藏进系统托盘并停止动画（不能调 Slint 的 window().hide()）。
+fn hide_to_tray(ctx: &AppContext) {
+    apply_window_show_cmd(
+        ctx,
+        windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+        "hide_to_tray: 收进托盘（动画已停）",
+    );
+}
+
+/// 将主窗口最小化到任务栏并停止动画。
+fn minimize_to_taskbar(ctx: &AppContext) {
+    apply_window_show_cmd(
+        ctx,
+        windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
+        "minimize_to_taskbar: 最小化到任务栏（动画已停）",
+    );
 }
 
 /// 从托盘打开或恢复主窗口。
@@ -1254,8 +1296,13 @@ fn show_window(ui: &AppWindow, ctx: &AppContext) {
         }
     }
     if hwnd != 0 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_SHOW};
         unsafe {
-            ShowWindow(hwnd as _, SW_RESTORE);
+            if IsWindowVisible(hwnd as _) == 0 || IsIconic(hwnd as _) != 0 {
+                ShowWindow(hwnd as _, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd as _, SW_SHOW);
+            }
             SetForegroundWindow(hwnd as _);
         }
     }
