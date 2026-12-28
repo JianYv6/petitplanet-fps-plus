@@ -26,6 +26,9 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 };
 use winit::platform::windows::WindowExtWindows;
 
+/// 自定义非客户区命中码：标题栏「收进系统托盘」按钮（避开系统保留 HT 常量 0~21）
+pub const HTTRAYBUTTON: usize = 100;
+
 /// 标题栏度量尺寸配置（逻辑像素单位，会自动随 DPI 缩放）
 #[derive(Debug, Clone)]
 pub struct TitlebarMetrics {
@@ -33,9 +36,11 @@ pub struct TitlebarMetrics {
     pub close_width: f32,
     pub maximize_width: f32,
     pub minimize_width: f32,
+    pub tray_width: f32,
     pub show_minimize: bool,
     pub show_maximize: bool,
     pub show_close: bool,
+    pub show_tray: bool,
 }
 
 impl Default for TitlebarMetrics {
@@ -45,9 +50,11 @@ impl Default for TitlebarMetrics {
             close_width: 46.0,
             maximize_width: 46.0,
             minimize_width: 46.0,
+            tray_width: 44.0,
             show_minimize: true,
             show_maximize: true,
             show_close: true,
+            show_tray: false,
         }
     }
 }
@@ -70,6 +77,21 @@ pub trait TitlebarAdapter<T: ComponentHandle>: Send + Sync + 'static {
     /// 按钮按下状态更新 (min, max, close)
     fn set_pressed(&self, component: &T, min: bool, max: bool, close: bool) {
         let _ = (component, min, max, close);
+    }
+
+    /// 托盘按钮悬停状态更新（默认空实现，保持原有接口兼容）
+    fn set_tray_hover(&self, component: &T, hover: bool) {
+        let _ = (component, hover);
+    }
+
+    /// 托盘按钮按下状态更新
+    fn set_tray_pressed(&self, component: &T, pressed: bool) {
+        let _ = (component, pressed);
+    }
+
+    /// 托盘按钮点击回调
+    fn on_tray_clicked(&self, component: &T, frame: &WindowFrame<T>) {
+        let _ = (component, frame);
     }
 
     /// 点击最小化按钮
@@ -495,6 +517,17 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                                     return LRESULT(HTMINBUTTON as isize);
                                 }
                             }
+
+                            // 收进系统托盘按钮（位于最小化按钮左侧）
+                            if metrics.show_tray {
+                                let tray_w = (metrics.tray_width * scale) as i32;
+                                let effective_min_w = if metrics.show_minimize { min_w } else { 0 };
+                                let tray_right = rect.right - effective_close_w - effective_max_w - effective_min_w;
+                                let tray_left = tray_right - tray_w;
+                                if x >= tray_left && x < tray_right {
+                                    return LRESULT(HTTRAYBUTTON as isize);
+                                }
+                            }
                         }
                     }
                 }
@@ -547,12 +580,15 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                     let adapter = state.adapter.clone();
                     let _ = weak.upgrade_in_event_loop(move |component| {
                         if let Some(pressed_code) = pressed {
+                            adapter.set_tray_pressed(&component, false);
+                            adapter.set_tray_hover(&component, false);
                             if hit == pressed_code {
                                 let is_min = pressed_code == HTMINBUTTON as usize;
                                 let is_max = pressed_code == HTMAXBUTTON as usize;
                                 let is_close = pressed_code == HTCLOSE as usize;
                                 adapter.set_pressed(&component, is_min, is_max, is_close);
                                 adapter.set_hover(&component, false, false, false);
+                                adapter.set_tray_pressed(&component, pressed_code == HTTRAYBUTTON as usize);
                             } else {
                                 adapter.set_pressed(&component, false, false, false);
                                 adapter.set_hover(&component, false, false, false);
@@ -561,8 +597,11 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                             let is_min = hit == HTMINBUTTON as usize;
                             let is_max = hit == HTMAXBUTTON as usize;
                             let is_close = hit == HTCLOSE as usize;
+                            let is_tray = hit == HTTRAYBUTTON as usize;
                             adapter.set_hover(&component, is_min, is_max, is_close);
                             adapter.set_pressed(&component, false, false, false);
+                            adapter.set_tray_hover(&component, is_tray);
+                            adapter.set_tray_pressed(&component, false);
                         }
                     });
                 }
@@ -587,6 +626,8 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                     let _ = weak.upgrade_in_event_loop(move |component| {
                         adapter.set_hover(&component, false, false, false);
                         adapter.set_pressed(&component, false, false, false);
+                        adapter.set_tray_hover(&component, false);
+                        adapter.set_tray_pressed(&component, false);
                     });
                 }
                 unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -596,7 +637,8 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
             WM_NCLBUTTONDOWN
                 if wparam.0 == HTMINBUTTON as usize
                     || wparam.0 == HTMAXBUTTON as usize
-                    || wparam.0 == HTCLOSE as usize =>
+                    || wparam.0 == HTCLOSE as usize
+                    || wparam.0 == HTTRAYBUTTON as usize =>
             {
                 if !state_ptr.is_null() {
                     let state = unsafe { &*state_ptr };
@@ -613,6 +655,8 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                             hit == HTCLOSE as usize,
                         );
                         adapter.set_hover(&component, false, false, false);
+                        adapter.set_tray_pressed(&component, hit == HTTRAYBUTTON as usize);
+                        adapter.set_tray_hover(&component, false);
                     });
                 }
                 LRESULT(0)
@@ -638,12 +682,14 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
 
                     let _ = weak.upgrade_in_event_loop(move |component| {
                         adapter.set_pressed(&component, false, false, false);
+                        adapter.set_tray_pressed(&component, false);
                         adapter.set_hover(
                             &component,
                             hit == HTMINBUTTON as usize,
                             hit == HTMAXBUTTON as usize,
                             hit == HTCLOSE as usize,
                         );
+                        adapter.set_tray_hover(&component, hit == HTTRAYBUTTON as usize);
 
                         if let Some(pressed_hit) = pressed
                             && pressed_hit == hit
@@ -658,6 +704,9 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                                 x if x == HTCLOSE as usize => {
                                     adapter.on_close_clicked(&component, &frame);
                                 }
+                                x if x == HTTRAYBUTTON as usize => {
+                                    adapter.on_tray_clicked(&component, &frame);
+                                }
                                 _ => {}
                             }
                         }
@@ -666,7 +715,8 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
 
                 let is_ctrl_button = hit == HTMINBUTTON as usize
                     || hit == HTMAXBUTTON as usize
-                    || hit == HTCLOSE as usize;
+                    || hit == HTCLOSE as usize
+                    || hit == HTTRAYBUTTON as usize;
                 if is_ctrl_button {
                     LRESULT(0)
                 } else {
@@ -684,6 +734,8 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                     let _ = weak.upgrade_in_event_loop(move |component| {
                         adapter.set_hover(&component, false, false, false);
                         adapter.set_pressed(&component, false, false, false);
+                        adapter.set_tray_hover(&component, false);
+                        adapter.set_tray_pressed(&component, false);
                     });
                 }
                 unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }

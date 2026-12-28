@@ -4,6 +4,7 @@ export global WindowControls {
     callback minimize();
     callback maximize();
     callback close();
+    callback tray();
     callback drag();
     callback double-click();
 
@@ -14,12 +15,14 @@ export global WindowControls {
     in-out property <bool> show-minimize: true;
     in-out property <bool> show-maximize: true;
     in-out property <bool> show-close: true;
+    in-out property <bool> show-tray: true;
     // 整体 UI 缩放（高分屏补偿），命中测试按它换算
     in-out property <float> ui-scale: 1;
     in-out property <length> titlebar-height: 44px;
     in-out property <length> close-width: 44px;
     in-out property <length> maximize-width: 44px;
     in-out property <length> minimize-width: 44px;
+    in-out property <length> tray-width: 44px;
 
     // 由 Win32 WM_ACTIVATE 消息驱动的窗口激活状态
     // Window active state driven by Win32 WM_ACTIVATE message
@@ -36,6 +39,8 @@ export global WindowControls {
     in-out property <bool> min-pressed: false;
     in-out property <bool> max-pressed: false;
     in-out property <bool> close-pressed: false;
+    in-out property <bool> tray-hover: false;
+    in-out property <bool> tray-pressed: false;
 }
 
 export component Titlebar inherits Rectangle {
@@ -100,6 +105,45 @@ export component Titlebar inherits Rectangle {
                 color: root.foreground-color;
                 vertical-alignment: center;
                 overflow: elide;
+            }
+        }
+
+        // 收进系统托盘按钮（自定义托盘槽 + 落入箭头线性图标，位于最小化左侧）
+        if WindowControls.show-tray: tray-btn := Rectangle {
+            width: WindowControls.tray-width;
+            background: WindowControls.tray-pressed ? root.btn-pressed-bg :
+                        WindowControls.tray-hover ? root.btn-hover-bg : transparent;
+            animate background { duration: 60ms; }
+
+            Path {
+                width: 10px;
+                height: 10px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                stroke: root.foreground-color;
+                stroke-width: 1px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+
+                // 箭头竖杆
+                MoveTo { x: 5; y: 0.5; }
+                LineTo { x: 5; y: 5.3; }
+                // 箭头 V 形两翼
+                MoveTo { x: 2.7; y: 3.3; }
+                LineTo { x: 5; y: 5.3; }
+                LineTo { x: 7.3; y: 3.3; }
+                // 托盘顶沿与内凹台阶
+                MoveTo { x: 0.5; y: 6.4; }
+                LineTo { x: 2.2; y: 6.4; }
+                LineTo { x: 2.7; y: 7.6; }
+                LineTo { x: 7.3; y: 7.6; }
+                LineTo { x: 7.8; y: 6.4; }
+                LineTo { x: 9.5; y: 6.4; }
+                // 托盘外壁与底边
+                MoveTo { x: 0.5; y: 6.4; }
+                LineTo { x: 0.5; y: 9.5; }
+                LineTo { x: 9.5; y: 9.5; }
+                LineTo { x: 9.5; y: 6.4; }
             }
         }
 

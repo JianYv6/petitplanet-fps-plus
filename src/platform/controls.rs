@@ -12,6 +12,7 @@ pub struct TitlebarButtons {
     pub show_minimize: bool,
     pub show_maximize: bool,
     pub show_close: bool,
+    pub show_tray: bool,
 }
 
 impl Default for TitlebarButtons {
@@ -20,6 +21,7 @@ impl Default for TitlebarButtons {
             show_minimize: true,
             show_maximize: true,
             show_close: true,
+            show_tray: false,
         }
     }
 }
@@ -47,9 +49,11 @@ impl TitlebarAdapter<AppWindow> for GlobalWindowControlsAdapter {
             close_width: controls.get_close_width() * k,
             maximize_width: controls.get_maximize_width() * k,
             minimize_width: controls.get_minimize_width() * k,
+            tray_width: controls.get_tray_width() * k,
             show_minimize: self.buttons.show_minimize && controls.get_show_minimize(),
             show_maximize: self.buttons.show_maximize && controls.get_show_maximize(),
             show_close: self.buttons.show_close && controls.get_show_close(),
+            show_tray: self.buttons.show_tray && controls.get_show_tray(),
         }
     }
 
@@ -86,6 +90,21 @@ impl TitlebarAdapter<AppWindow> for GlobalWindowControlsAdapter {
         let controls = component.global::<crate::WindowControls>();
         controls.invoke_close();
     }
+
+    fn set_tray_hover(&self, component: &AppWindow, hover: bool) {
+        let controls = component.global::<crate::WindowControls>();
+        if controls.get_tray_hover() != hover { controls.set_tray_hover(hover); }
+    }
+
+    fn set_tray_pressed(&self, component: &AppWindow, pressed: bool) {
+        let controls = component.global::<crate::WindowControls>();
+        if controls.get_tray_pressed() != pressed { controls.set_tray_pressed(pressed); }
+    }
+
+    fn on_tray_clicked(&self, component: &AppWindow, _frame: &WindowFrame<AppWindow>) {
+        let controls = component.global::<crate::WindowControls>();
+        controls.invoke_tray();
+    }
 }
 
 /// 快速绑定主窗口 global WindowControls 的回调与同步
@@ -101,6 +120,7 @@ pub fn setup_global_window_controls(
     controls.set_show_minimize(buttons.show_minimize);
     controls.set_show_maximize(buttons.show_maximize);
     controls.set_show_close(buttons.show_close);
+    controls.set_show_tray(buttons.show_tray);
     controls.set_maximized(false);
 
     // 2. 监听最大化/还原状态变化 / 2. Listen to maximize/restore state changes

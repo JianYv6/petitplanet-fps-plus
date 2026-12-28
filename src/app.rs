@@ -105,7 +105,6 @@ pub fn run() {
     ui.set_auto_minimize(initial_cfg.auto_minimize);
     ui.set_minimize_on_launch(initial_cfg.minimize_on_launch);
     ui.set_auto_exit(initial_cfg.auto_exit);
-    ui.set_close_to_tray(initial_cfg.close_to_tray);
     ui.set_game_path(SharedString::from(initial_cfg.game_path.as_str()));
 
     let controls = ui.global::<WindowControls>();
@@ -116,6 +115,7 @@ pub fn run() {
         show_minimize: true,
         show_maximize: false,
         show_close: true,
+        show_tray: true,
     };
     let frame = WindowFrame::new(
         &ui,
@@ -188,29 +188,29 @@ pub fn run() {
         trigger_launch_game(LaunchSource::Auto, &ui, &ctx);
     }
 
-    // ---- 关闭：按配置决定收进系统托盘（默认）或直接退出 ----
+    // ---- 关闭：直接退出并恢复原帧率（收进托盘请点标题栏托盘图标或托盘菜单）----
     {
-        let ctx = ctx.clone();
+        let cmd_tx = cmd_tx.clone();
         controls.on_close(move || {
-            let _ = handle_close_request(&ctx);
+            cmd_tx.send(Command::Quit).ok();
+            slint::quit_event_loop().ok();
         });
     }
-    // Alt+F4 / 系统关闭请求，同样遵循关闭行为配置
+    // Alt+F4 / 系统关闭请求，同样直接退出
     {
-        let ctx = ctx.clone();
+        let cmd_tx = cmd_tx.clone();
         ui.on_close_requested(move || {
-            let _ = handle_close_request(&ctx);
+            cmd_tx.send(Command::Quit).ok();
+            slint::quit_event_loop().ok();
         });
     }
-    // run_event_loop_until_quit 下确保系统级关闭请求按配置收进托盘或彻底退出
+    // run_event_loop_until_quit 下确保系统级关闭请求彻底退出进程
     {
-        let ctx = ctx.clone();
+        let cmd_tx = cmd_tx.clone();
         ui.window().on_close_requested(move || {
-            if handle_close_request(&ctx) {
-                slint::CloseRequestResponse::KeepWindowShown
-            } else {
-                slint::CloseRequestResponse::HideWindow
-            }
+            cmd_tx.send(Command::Quit).ok();
+            slint::quit_event_loop().ok();
+            slint::CloseRequestResponse::HideWindow
         });
     }
 
@@ -219,6 +219,14 @@ pub fn run() {
         let ctx = ctx.clone();
         controls.on_minimize(move || {
             minimize_to_taskbar(&ctx);
+        });
+    }
+
+    // ---- 标题栏托盘图标按钮：收进系统托盘继续后台运行 ----
+    {
+        let ctx = ctx.clone();
+        controls.on_tray(move || {
+            hide_to_tray(&ctx);
         });
     }
 
@@ -333,7 +341,7 @@ pub fn run() {
     {
         let weak = ui.as_weak();
         let cfg_cell = Rc::clone(&cfg_cell);
-        ui.on_save_settings(move |auto_start, auto_minimize, minimize_on_launch, auto_exit, close_to_tray, game_path| {
+        ui.on_save_settings(move |auto_start, auto_minimize, minimize_on_launch, auto_exit, game_path| {
             let Some(u) = weak.upgrade() else { return };
             let cleaned_path = game_path.trim().trim_matches('"').to_string();
             if auto_start && cleaned_path.is_empty() {
@@ -354,14 +362,13 @@ pub fn run() {
             cfg.auto_minimize = auto_minimize;
             cfg.minimize_on_launch = minimize_on_launch;
             cfg.auto_exit = auto_exit;
-            cfg.close_to_tray = close_to_tray;
             cfg.game_path = cleaned_path.clone();
             cfg.target_fps = (u.get_target() as u32).clamp(FPS_MIN, FPS_MAX);
             match config::save(&cfg) {
                 Ok(()) => {
                     config::log_event(format!(
-                        "保存设置：auto_start={} auto_minimize={} minimize_on_launch={} auto_exit={} close_to_tray={} game_path={:?} target_fps={}",
-                        cfg.auto_start, cfg.auto_minimize, cfg.minimize_on_launch, cfg.auto_exit, cfg.close_to_tray, cfg.game_path, cfg.target_fps
+                        "保存设置：auto_start={} auto_minimize={} minimize_on_launch={} auto_exit={} game_path={:?} target_fps={}",
+                        cfg.auto_start, cfg.auto_minimize, cfg.minimize_on_launch, cfg.auto_exit, cfg.game_path, cfg.target_fps
                     ));
                     u.set_game_path(SharedString::from(cleaned_path));
                     if !u.get_settings_tip_error() {
@@ -715,7 +722,6 @@ fn open_settings_panel(
     u.set_auto_minimize(cfg.auto_minimize);
     u.set_minimize_on_launch(cfg.minimize_on_launch);
     u.set_auto_exit(cfg.auto_exit);
-    u.set_close_to_tray(cfg.close_to_tray);
     if let Some((msg, is_err)) = tip_override {
         u.set_game_path(SharedString::from(cfg.game_path.as_str()));
         u.set_settings_tip(SharedString::from(msg));
@@ -1168,18 +1174,6 @@ fn open_in_browser(url: &str) {
         );
     }
     log(format!("open-url: {url}"));
-}
-
-/// 处理主窗口关闭请求：返回 `true` 表示已收进托盘，`false` 表示退出程序。
-fn handle_close_request(ctx: &AppContext) -> bool {
-    if ctx.cfg_cell.borrow().close_to_tray {
-        hide_to_tray(ctx);
-        true
-    } else {
-        ctx.cmd_tx.send(Command::Quit).ok();
-        slint::quit_event_loop().ok();
-        false
-    }
 }
 
 /// 查找主窗口 HWND、暂停动画并执行原生 ShowWindow 命令（避免 Slint 隐藏最后一个窗口后直接退出事件循环）。

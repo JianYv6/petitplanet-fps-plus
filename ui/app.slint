@@ -197,7 +197,6 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-minimize: true;
     in-out property <bool> minimize-on-launch: false;
     in-out property <bool> auto-exit: false;
-    in-out property <bool> close-to-tray: true;
     in-out property <string> game-path: "";
     in-out property <string> settings-tip: "";
     in-out property <bool> settings-tip-error: false;
@@ -233,7 +232,7 @@ export component AppWindow inherits Window {
     callback slider-changed(float);
     callback open-url(string);
     callback open-settings();
-    callback save-settings(bool, bool, bool, bool, bool, string);
+    callback save-settings(bool, bool, bool, bool, string);
     callback browse-game-path();
     callback detect-game-path();
 
@@ -627,7 +626,7 @@ export component AppWindow inherits Window {
                         // 版本号：跟仓库 tag 对齐
                         Rectangle { width: 2px; }
                         Text {
-                            text: "v0.3";
+                            text: "v0.4";
                             font-size: 11px;
                             color: Theme.text-weak;
                             vertical-alignment: center;
@@ -683,9 +682,9 @@ export component AppWindow inherits Window {
 
             Rectangle {
                 width: 520px;
-                height: 500px;
+                height: 470px;
                 x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
+                y: (parent.height - self.height) / 2 + 6px;
                 border-radius: 16px;
                 background: Theme.dark ? rgba(28, 34, 46, 0.94) : rgba(255, 255, 255, 0.94);
                 border-width: 1px;
@@ -698,8 +697,8 @@ export component AppWindow inherits Window {
                 TouchArea {}
 
                 VerticalLayout {
-                    padding: 20px;
-                    spacing: 11px;
+                    padding: 22px;
+                    spacing: 13px;
 
                     // 标题行
                     HorizontalLayout {
@@ -840,34 +839,6 @@ export component AppWindow inherits Window {
                             y: (parent.height - self.height) / 2;
                             ToggleSwitch {
                                 checked <=> root.auto-exit;
-                            }
-                        }
-                    }
-
-                    // 开关 5：关闭按钮最小化到托盘
-                    HorizontalLayout {
-                        spacing: 12px;
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-                            Text {
-                                text: "关闭按钮最小化到托盘";
-                                font-family: "MiSans Demibold";
-                                font-size: 13px;
-                                color: Theme.text;
-                            }
-                            Text {
-                                text: "关闭主窗口时最小化到托盘，托盘菜单可退出（默认开启）";
-                                font-size: 11px;
-                                color: Theme.text-weak;
-                            }
-                        }
-                        Rectangle {
-                            width: 44px;
-                            height: 24px;
-                            y: (parent.height - self.height) / 2;
-                            ToggleSwitch {
-                                checked <=> root.close-to-tray;
                             }
                         }
                     }
@@ -1023,7 +994,7 @@ export component AppWindow inherits Window {
                             save-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
-                                    root.save-settings(root.auto-start, root.auto-minimize, root.minimize-on-launch, root.auto-exit, root.close-to-tray, root.game-path);
+                                    root.save-settings(root.auto-start, root.auto-minimize, root.minimize-on-launch, root.auto-exit, root.game-path);
                                 }
                             }
                         }

@@ -24,8 +24,6 @@ pub struct Config {
     pub minimize_on_launch: bool,
     /// 检测到游戏关闭后，是否自动退出本程序（默认关闭）。
     pub auto_exit: bool,
-    /// 点击关闭按钮时是否最小化到系统托盘（默认开启）。
-    pub close_to_tray: bool,
     /// 目标帧率上限（默认 120）。
     pub target_fps: u32,
 }
@@ -38,7 +36,6 @@ impl Default for Config {
             auto_minimize: true,
             minimize_on_launch: false,
             auto_exit: false,
-            close_to_tray: true,
             target_fps: 120,
         }
     }
@@ -160,11 +157,6 @@ pub fn parse(text: &str) -> Config {
                     cfg.auto_exit = b;
                 }
             }
-            "close_to_tray" => {
-                if let Some(b) = parse_bool(val) {
-                    cfg.close_to_tray = b;
-                }
-            }
             "target_fps" => {
                 if let Ok(fps) = val.parse::<u32>() {
                     cfg.target_fps = fps.clamp(FPS_MIN, FPS_MAX);
@@ -185,14 +177,12 @@ auto_start={}\r\n\
 auto_minimize={}\r\n\
 minimize_on_launch={}\r\n\
 auto_exit={}\r\n\
-close_to_tray={}\r\n\
 target_fps={}\r\n",
         cfg.game_path.trim(),
         cfg.auto_start,
         cfg.auto_minimize,
         cfg.minimize_on_launch,
         cfg.auto_exit,
-        cfg.close_to_tray,
         target
     )
 }
@@ -216,7 +206,6 @@ mod tests {
         assert!(cfg.auto_minimize);
         assert!(!cfg.minimize_on_launch);
         assert!(!cfg.auto_exit);
-        assert!(cfg.close_to_tray);
         assert_eq!(cfg.game_path, "");
         assert_eq!(cfg.target_fps, 120);
     }
@@ -229,7 +218,6 @@ mod tests {
             auto_minimize: false,
             minimize_on_launch: true,
             auto_exit: true,
-            close_to_tray: false,
             target_fps: 165,
         };
         let text = serialize(&original);
@@ -247,7 +235,6 @@ auto_start = 1
 auto_minimize = off
 minimize_on_launch = yes
 auto_exit = true
-close_to_tray = false
 target_fps = 99999
 unknown_key = foo
 ";
@@ -256,7 +243,6 @@ unknown_key = foo
         assert!(!cfg.auto_minimize);
         assert!(cfg.minimize_on_launch);
         assert!(cfg.auto_exit);
-        assert!(!cfg.close_to_tray);
         assert_eq!(cfg.target_fps, FPS_MAX);
         assert_eq!(cfg.game_path, "");
     }
@@ -329,7 +315,6 @@ unknown_key = foo
             auto_minimize: false,
             minimize_on_launch: true,
             auto_exit: true,
-            close_to_tray: false,
             target_fps: 144,
         };
         save_to_path(&legacy, &legacy_cfg).expect("write legacy config");
