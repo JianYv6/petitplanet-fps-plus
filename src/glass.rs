@@ -522,7 +522,9 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
     let dark = ctx.dark;
     let bg_alpha = ctx.bg_alpha;
 
-    let body_a_base = if bg_alpha >= 0.999 { 1.0 } else { 0.85 + 0.15 * bg_alpha };
+    // 玻璃本体填充 alpha：满背景不透明度时=1；背景透明时保留至少 0.30 雾面使文字清晰且玻璃不消失
+    let glass_body_a = if bg_alpha >= 0.999 { 1.0 } else { 0.30 + 0.70 * bg_alpha };
+    let body_a_base = if spec.kind == Kind::Glass { glass_body_a } else { 1.0 };
 
     let (sh_rgb, sh_a) = match spec.kind {
         Kind::Glass if spec.interactive => {
@@ -598,7 +600,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                 continue;
             }
 
-            let (ic_r, ic_g, ic_b) = match spec.kind {
+            let ((ic_r, ic_g, ic_b), hl) = match spec.kind {
                 Kind::Glass => {
                     let nx = geom.nx[idx];
                     let ny = geom.ny[idx];
@@ -622,6 +624,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                     }
 
                     let mut c = field.sample_mixed(at_x, at_y);
+                    let mut hl = 0.0_f32;
                     let sharp = c;
 
                     // 仅在色散位移达到可感知像素量时才做额外采样（内圈偏移 <0.35px 跳过）
@@ -673,14 +676,9 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                     }
 
                     let spec_gain = spec_v * 1.2 + cursor_edge;
-                    c.0 += 255.0 * spec_gain;
-                    c.1 += 255.0 * spec_gain;
-                    c.2 += 255.0 * spec_gain;
-
                     let caus = geom.caustic[idx] * (directional * 0.05 + opposite * 0.095 + hover.amount * 0.012);
-                    c.0 += 255.0 * caus;
-                    c.1 += 255.0 * caus;
-                    c.2 += 255.0 * caus;
+                    // 方向亮边/焦散作为独立白色高光层，稍后按 alpha 叠加（不随玻璃底色变淡而消失）
+                    hl += spec_gain + caus;
 
                     let broad = geom.broad[idx] * (0.034 + press * 0.045 + hover.amount * 0.016);
                     c = over(c, (255.0, 255.0, 255.0), broad);
@@ -691,7 +689,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                         let r2 = dxm * dxm + dym * dym;
                         if r2 < 32400.0 {
                             let t = 1.0 - r2 * (1.0 / 32400.0);
-                            c = over(c, (255.0, 255.0, 255.0), t * t * t * 0.055 * hover.amount);
+                            hl += t * t * t * 0.065 * hover.amount;
                         }
                     }
 
@@ -707,12 +705,12 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                             c = over(c, (128.0, 152.0, 198.0), k);
                         }
                     }
-                    c
+                    (c, hl)
                 }
                 Kind::Solid => {
                     let base = if dark { (251.0, 251.0, 253.0) } else { (255.0, 255.0, 255.0) };
                     let p2 = (1.0 - ly / (r.h * 0.5)).clamp(0.0, 1.0);
-                    over(base, (255.0, 255.0, 255.0), 50.0 / 255.0 * p2 + 0.03 * hover.amount)
+                    (over(base, (255.0, 255.0, 255.0), 50.0 / 255.0 * p2 + 0.03 * hover.amount), 0.0)
                 }
                 Kind::Main | Kind::MainRunning => {
                     let t = main_t;
@@ -724,23 +722,32 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                         ((32.0, 128.0, 250.0), (20.0, 104.0, 238.0))
                     };
                     let boost = 10.0 * hover.amount;
-                    (
+                    let rgb = (
                         (top.0 + (bot.0 - top.0) * t + boost).min(255.0),
                         (top.1 + (bot.1 - top.1) * t + boost).min(255.0),
                         (top.2 + (bot.2 - top.2) * t + boost).min(255.0),
-                    )
+                    );
+                    (rgb, 0.0)
                 }
             };
 
             let body_a = body_a_base * cov;
-            let a_out = body_a + sh_alpha * (1.0 - body_a);
+            // 阴影强度随背景不透明度衰减（透明窗口上重阴影会显脏，只留玻璃本身轮廓）
+            let sh_eff = if bg_alpha >= 0.999 { sh_alpha } else { sh_alpha * (0.3 + 0.7 * bg_alpha) };
+            let a0 = body_a + sh_eff * (1.0 - body_a);
+            let prem0_r = ic_r * body_a + shr * sh_eff * (1.0 - body_a);
+            let prem0_g = ic_g * body_a + shg * sh_eff * (1.0 - body_a);
+            let prem0_b = ic_b * body_a + shb * sh_eff * (1.0 - body_a);
+            // 叠加独立高光层（亮边、焦散、光标流光），保持玻璃边缘折射与亮边始终清晰
+            let hl_a = hl.clamp(0.0, 1.0) * cov;
+            let a_out = hl_a + a0 * (1.0 - hl_a);
             let o = idx * 4;
             if a_out <= 1e-5 {
                 pixels[o] = 0; pixels[o + 1] = 0; pixels[o + 2] = 0; pixels[o + 3] = 0;
             } else {
-                let prem_r = ic_r * body_a + shr * sh_alpha * (1.0 - body_a);
-                let prem_g = ic_g * body_a + shg * sh_alpha * (1.0 - body_a);
-                let prem_b = ic_b * body_a + shb * sh_alpha * (1.0 - body_a);
+                let prem_r = 255.0 * hl_a + prem0_r * (1.0 - hl_a);
+                let prem_g = 255.0 * hl_a + prem0_g * (1.0 - hl_a);
+                let prem_b = 255.0 * hl_a + prem0_b * (1.0 - hl_a);
                 pixels[o] = (prem_r / a_out).clamp(0.0, 255.0) as u8;
                 pixels[o + 1] = (prem_g / a_out).clamp(0.0, 255.0) as u8;
                 pixels[o + 2] = (prem_b / a_out).clamp(0.0, 255.0) as u8;
@@ -811,14 +818,7 @@ pub fn render_static(ctx: &SceneField) -> StaticTiles {
 }
 
 fn tile_image(ctx: &SceneField, spec: &Spec, hover: Hover) -> Image {
-    let mut buf = render_ctx_tile(ctx, spec, hover);
-    if spec.kind == Kind::Glass && ctx.bg_alpha < 0.999 {
-        let a_mul = ctx.bg_alpha.max(0.0);
-        for px in buf.make_mut_bytes().chunks_exact_mut(4) {
-            px[3] = (px[3] as f32 * a_mul).round() as u8;
-        }
-    }
-    Image::from_rgba8(buf)
+    Image::from_rgba8(render_ctx_tile(ctx, spec, hover))
 }
 
 pub fn render_card(ctx: &SceneField, card_hover: Hover) -> Image {

@@ -969,7 +969,6 @@ pub fn run() {
     {
         let weak = ui.as_weak();
         let cfg_cell = Rc::clone(&cfg_cell);
-        let hwnd_cell = Arc::clone(&hwnd_cell);
         let save_timer = Rc::new(Timer::default());
         {
             let cfg_cell = Rc::clone(&cfg_cell);
@@ -984,8 +983,8 @@ pub fn run() {
         ui.on_opacity_changed(move |v| {
             let Some(u) = weak.upgrade() else { return };
             let p = (v as u32).clamp(0, 100);
+            // 仅改背景层离屏图层透明度，实时丝滑且无需重设 Win32 材质；文字与玻璃亮边保持清晰
             u.set_window_opacity(p as i32);
-            platform::set_window_opacity(hwnd_cell.load(Ordering::SeqCst), p);
             cfg_cell.borrow_mut().window_opacity = p;
             save_timer.restart();
         });

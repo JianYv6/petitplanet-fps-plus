@@ -45,23 +45,42 @@ pub fn apply_mica_effect<T: ComponentHandle + 'static>(
     }
 }
 
-/// 设置背景 UI 的不透明度环境（0~100，仅控制亚克力透出，不改变文字/图标清晰度）：
-/// - 移除旧版遗留的 `WS_EX_LAYERED` 整窗分层属性（整窗 LWA_ALPHA 会把文字一起变淡）；
-/// - 与 winit 一致启用 `DwmEnableBlurBehindWindow` + `DWMWA_SYSTEMBACKDROP_TYPE = Acrylic(3)`，
-///   不调用 `DwmExtendFrameIntoClientArea`（负边距框延伸在 Win11 下会覆盖 Acrylic backdrop）。
+/// 设置背景亚克力环境（在启动、窗口重建/恢复显示时调用一次即可）：
+/// - 移除旧版 `WS_EX_LAYERED` 整窗分层属性，文字/图标不再随透明度变淡；
+/// - 关闭系统 backdrop（`DWMWA_SYSTEMBACKDROP_TYPE = 0`）与默认空 region 模糊，避免双重模糊与灰白雾；
+/// - 通过 `SetWindowCompositionAttribute` 启用自定义低 tint 亚克力（`ACCENT_ENABLE_ACRYLICBLURBEHIND`），
+///   tint alpha 仅约 9%，透出桌面模糊细节更干净通透，不发灰发白。
 pub fn set_window_opacity(hwnd: isize, percent: u32) {
     let _ = (hwnd, percent);
     #[cfg(target_os = "windows")]
     unsafe {
+        use std::ffi::c_void;
         use windows_sys::Win32::Graphics::Dwm::{
-            DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_BLURREGION, DWM_BB_ENABLE,
-            DWM_BLURBEHIND, DWMWA_SYSTEMBACKDROP_TYPE,
+            DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BLURBEHIND, DWMWA_SYSTEMBACKDROP_TYPE,
         };
-        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
         };
+        #[repr(C)]
+        struct AccentPolicy {
+            accent_state: i32,
+            accent_flags: u32,
+            gradient_color: u32,
+            animation_id: u32,
+        }
+        #[repr(C)]
+        struct WinCompAttrData {
+            attribute: i32,
+            data: *mut c_void,
+            size_of_data: usize,
+        }
+        type SetWinCompAttrFn = unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            *mut WinCompAttrData,
+        ) -> i32;
+
         if hwnd == 0 {
             return;
         }
@@ -79,23 +98,44 @@ pub fn set_window_opacity(hwnd: isize, percent: u32) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
             );
         }
-        let region = CreateRectRgn(0, 0, -1, -1);
-        let bb = DWM_BLURBEHIND {
-            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-            fEnable: 1,
-            hRgnBlur: region,
-            fTransitionOnMaximized: 0,
-        };
-        let _ = DwmEnableBlurBehindWindow(h, &bb);
-        if !region.is_null() {
-            let _ = DeleteObject(region);
-        }
-        let backdrop_type: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
+
+        // 1) 关闭系统 backdrop（0 = DWMSBT_NONE）与旧 blur-behind
+        let backdrop_none: i32 = 0;
         let _ = DwmSetWindowAttribute(
             h,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,
-            &backdrop_type as *const i32 as *const _,
+            &backdrop_none as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         );
+        let bb = DWM_BLURBEHIND {
+            dwFlags: 1, // DWM_BB_ENABLE
+            fEnable: 0,
+            hRgnBlur: std::ptr::null_mut(),
+            fTransitionOnMaximized: 0,
+        };
+        let _ = DwmEnableBlurBehindWindow(h, &bb);
+
+        // 2) 自定义低 tint 亚克力（ABGR：alpha=0x16≈8.6%，RGB 为中性深冷灰）
+        let user32_w: [u16; 11] = [117, 115, 101, 114, 51, 50, 46, 100, 108, 108, 0];
+        let mod_user32 = GetModuleHandleW(user32_w.as_ptr());
+        if !mod_user32.is_null() {
+            let proc = GetProcAddress(mod_user32, b"SetWindowCompositionAttribute\0".as_ptr());
+            if let Some(fptr) = proc {
+                let f: SetWinCompAttrFn = std::mem::transmute(fptr);
+                let tint_abgr: u32 = (0x16u32 << 24) | (0x2a << 16) | (0x22 << 8) | 0x1c;
+                let mut accent = AccentPolicy {
+                    accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                    accent_flags: 2,
+                    gradient_color: tint_abgr,
+                    animation_id: 0,
+                };
+                let mut data = WinCompAttrData {
+                    attribute: 19, // WCA_ACCENT_POLICY
+                    data: &mut accent as *mut AccentPolicy as *mut c_void,
+                    size_of_data: std::mem::size_of::<AccentPolicy>(),
+                };
+                let _ = f(h, &mut data);
+            }
+        }
     }
 }
