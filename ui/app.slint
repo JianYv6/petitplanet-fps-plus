@@ -297,6 +297,7 @@ export component AppWindow inherits Window {
     in property <image> main-run-tile;
     in property <image> main-run-hover-tile;
     in property <image> settings-tile;
+    in property <image> modal-glass-tile;
     in property <image> settings-hover-tile;
 
     // ── 动效相位（Rust 侧 60fps 小定时器驱动）──
@@ -905,11 +906,11 @@ export component AppWindow inherits Window {
             vertical-alignment: center;
         }
 
-        // ── 设置浮层：无感启动游戏配置 + 整窗透明度 ──
+        // ── 设置浮层：液态玻璃面板 + 无感启动配置 + 背景不透明度 ──
         if root.settings-open: Rectangle {
             width: 100%;
             height: 100%;
-            background: rgba(10, 14, 22, 0.36);
+            background: Theme.dark ? rgba(6, 10, 20, 0.40) : rgba(20, 28, 44, 0.22);
 
             // 点击遮罩关闭
             TouchArea {
@@ -918,18 +919,14 @@ export component AppWindow inherits Window {
                 }
             }
 
-            Rectangle {
-                width: 520px;
-                height: 524px;
+            GlassSurface {
+                width: 540px;
+                height: 528px;
                 x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2 + 6px;
-                border-radius: 16px;
-                background: Theme.dark ? rgba(28, 34, 46, 0.94) : rgba(255, 255, 255, 0.94);
-                border-width: 1px;
-                border-color: Theme.card-border;
-                drop-shadow-blur: 28px;
-                drop-shadow-color: rgba(10, 18, 38, 0.24);
-                drop-shadow-offset-y: 10px;
+                y: (parent.height - self.height) / 2;
+                margin: 22px;
+                tile: root.modal-glass-tile;
+                border-radius: 24px;
 
                 // 吞掉卡片内点击，防止穿透关闭
                 TouchArea {}
@@ -1086,27 +1083,35 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // 背景不透明度：仅调背景，文字图标保持清晰，实时生效并自动保存
-                    HorizontalLayout {
-                        spacing: 12px;
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
+                    // 背景不透明度：标签/百分比与滑块上下分行，滑块整行铺满不超出弹窗
+                    VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
                             Text {
                                 text: "背景不透明度";
                                 font-family: "MiSans";
                                 font-weight: 600;
                                 font-size: 13px;
                                 color: Theme.text;
+                                vertical-alignment: center;
                             }
+                            Rectangle { horizontal-stretch: 1; }
                             Text {
-                                text: "仅调背景底色，文字图标清晰；调低底色退净，彩色流光保留并透出模糊背景";
-                                font-size: 11px;
-                                color: Theme.text-weak;
+                                text: "\{root.window-opacity}%";
+                                font-family: "MiSans";
+                                font-weight: 600;
+                                font-size: 13px;
+                                color: Theme.accent;
+                                vertical-alignment: center;
                             }
                         }
+                        Text {
+                            text: "调低底色退净，彩色流光保留，文字图标始终清晰";
+                            font-size: 11px;
+                            color: Theme.text-weak;
+                        }
                         Slider {
-                            width: 130px;
+                            height: 22px;
                             minimum: 0;
                             maximum: 100;
                             value: root.window-opacity;
@@ -1114,13 +1119,6 @@ export component AppWindow inherits Window {
                                 root.window-opacity = Math.round(v);
                                 root.opacity-changed(Math.round(v));
                             }
-                        }
-                        Text {
-                            width: 38px;
-                            text: "\{root.window-opacity}%";
-                            font-size: 12px;
-                            color: Theme.text-sub;
-                            vertical-alignment: center;
                         }
                     }
 

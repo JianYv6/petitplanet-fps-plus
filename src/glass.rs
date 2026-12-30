@@ -37,6 +37,7 @@ pub const APPLY: Rect = Rect { x: 552.0, y: 204.0, w: 72.0, h: 36.0 };
 pub const LAUNCH: Rect = Rect { x: 370.0, y: 458.0, w: 176.0, h: 48.0 };
 pub const MAIN: Rect = Rect { x: 558.0, y: 458.0, w: 322.0, h: 48.0 };
 pub const SETTINGS: Rect = Rect { x: 452.0, y: 520.0, w: 44.0, h: 20.0 };
+pub const MODAL: Rect = Rect { x: 180.0, y: 16.0, w: 540.0, h: 528.0 };
 
 /// 控件矩形（设计像素，绝对坐标）
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +170,8 @@ pub enum Kind {
     Main,
     /// 主按钮运行中红色
     MainRunning,
+    /// 设置弹窗液态玻璃面板（奶白基底更通透、固定填充保证文字清晰）
+    ModalGlass,
 }
 
 /// 一个玻璃控件的渲染规格
@@ -524,7 +527,11 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
 
     // 玻璃本体填充 alpha：满背景不透明度时=1；背景透明时保留约 0.16~0.25 薄雾，让流光与亚克力模糊透进玻璃
     let glass_body_a = if bg_alpha >= 0.999 { 1.0 } else { 0.16 + 0.84 * bg_alpha };
-    let body_a_base = if spec.kind == Kind::Glass { glass_body_a } else { 1.0 };
+    let body_a_base = match spec.kind {
+        Kind::Glass => glass_body_a,
+        Kind::ModalGlass => if dark { 0.78 } else { 0.80 },
+        _ => 1.0,
+    };
 
     let (sh_rgb, sh_a) = match spec.kind {
         Kind::Glass if spec.interactive => {
@@ -532,6 +539,9 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
         }
         Kind::Glass => {
             if dark { ((0.0, 0.0, 0.0), 42.0 / 255.0) } else { ((50.0, 80.0, 140.0), 20.0 / 255.0) }
+        }
+        Kind::ModalGlass => {
+            if dark { ((0.0, 0.0, 0.0), 118.0 / 255.0) } else { ((22.0, 38.0, 80.0), 62.0 / 255.0) }
         }
         Kind::Solid => {
             if dark { ((15.0, 20.0, 40.0), 80.0 / 255.0) } else { ((40.0, 70.0, 130.0), 50.0 / 255.0) }
@@ -601,7 +611,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
             }
 
             let ((ic_r, ic_g, ic_b), hl) = match spec.kind {
-                Kind::Glass => {
+                Kind::Glass | Kind::ModalGlass => {
                     let nx = geom.nx[idx];
                     let ny = geom.ny[idx];
                     let edge = geom.edge[idx];
@@ -705,6 +715,11 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                             c = over(c, (128.0, 152.0, 198.0), k);
                         }
                     }
+                    if spec.kind == Kind::ModalGlass {
+                        // 奶白/深灰玻璃基底保证设置文字清晰，混入少量折射采样色透出流光色彩
+                        let base_c = if dark { (30.0, 38.0, 54.0) } else { (245.0, 248.0, 255.0) };
+                        c = over(base_c, c, 0.26);
+                    }
                     (c, hl)
                 }
                 Kind::Solid => {
@@ -732,8 +747,8 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
             };
 
             let body_a = body_a_base * cov;
-            // 阴影强度随背景不透明度衰减（透明窗口上重阴影会显脏，只留玻璃本身轮廓）
-            let sh_eff = if bg_alpha >= 0.999 { sh_alpha } else { sh_alpha * (0.3 + 0.7 * bg_alpha) };
+            // 阴影强度随背景不透明度衰减（弹窗玻璃为独立浮层，阴影不衰减）
+            let sh_eff = if spec.kind == Kind::ModalGlass || bg_alpha >= 0.999 { sh_alpha } else { sh_alpha * (0.3 + 0.7 * bg_alpha) };
             let a0 = body_a + sh_eff * (1.0 - body_a);
             let prem0_r = ic_r * body_a + shr * sh_eff * (1.0 - body_a);
             let prem0_g = ic_g * body_a + shg * sh_eff * (1.0 - body_a);
@@ -772,6 +787,7 @@ pub fn spec_input() -> Spec { Spec::glass(INPUT, 11.0, 11.0, 0.22, 1.8, 14.0, fa
 pub fn spec_apply() -> Spec { Spec::glass(APPLY, 11.0, 11.0, 0.22, 1.8, 14.0, false) }
 pub fn spec_launch() -> Spec { Spec::glass(LAUNCH, 13.0, 12.0, 0.22, 1.8, 14.0, false) }
 pub fn spec_settings() -> Spec { Spec::glass(SETTINGS, 9.0, 7.0, 0.18, 1.2, 10.0, false) }
+pub fn spec_modal() -> Spec { Spec { kind: Kind::ModalGlass, ..Spec::glass(MODAL, 24.0, 20.0, 0.32, 2.6, 22.0, false) } }
 
 pub fn spec_chip_selected() -> Spec {
     Spec { kind: Kind::Solid, ..spec_chip(0) }
@@ -819,6 +835,10 @@ pub fn render_static(ctx: &SceneField) -> StaticTiles {
 
 fn tile_image(ctx: &SceneField, spec: &Spec, hover: Hover) -> Image {
     Image::from_rgba8(render_ctx_tile(ctx, spec, hover))
+}
+
+pub fn render_modal(ctx: &SceneField) -> Image {
+    tile_image(ctx, &spec_modal(), Hover::default())
 }
 
 pub fn render_card(ctx: &SceneField, card_hover: Hover) -> Image {

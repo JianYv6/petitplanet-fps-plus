@@ -44,6 +44,7 @@ struct GlassState {
     my_target: f32,
     frame_idx: u64,
     last_bg_alpha: f32,
+    prev_modal_open: bool,
     roll_t: f32,
     roll_active: bool,
     shake_t: f32,
@@ -68,6 +69,7 @@ impl GlassState {
             my_target: -999.0,
             frame_idx: 0,
             last_bg_alpha: -1.0,
+            prev_modal_open: false,
             roll_t: 1.0,
             roll_active: false,
             shake_t: 1.0,
@@ -175,14 +177,38 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
         st.static_dark = Some(dark);
     }
 
+    let settings_open = ui.get_settings_open();
+    let modal_changed = settings_open != st.prev_modal_open;
+    st.prev_modal_open = settings_open;
+    let bg_alpha_changed = (st.last_bg_alpha - bg_alpha).abs() > 0.0001;
+
+    // 弹窗打开时背景卡片被遮罩盖住，跳过大卡片/chips 重绘省 CPU，集中算弹窗液态玻璃
+    if settings_open {
+        if st.frame_idx % 3 == 0 || bg_alpha_changed || dark_changed || modal_changed {
+            ui.set_modal_glass_tile(glass::render_modal(&ctx));
+            let (chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
+            ui.set_chip_tile_0(chips[0].clone());
+            ui.set_chip_tile_1(chips[1].clone());
+            ui.set_chip_tile_2(chips[2].clone());
+            ui.set_chip_tile_3(chips[3].clone());
+            ui.set_chip_tile_4(chips[4].clone());
+            ui.set_input_tile(input);
+            ui.set_apply_tile(apply);
+            ui.set_launch_tile(launch);
+            ui.set_settings_tile(settings);
+            st.last_bg_alpha = bg_alpha;
+        }
+        st.frame_idx = st.frame_idx.wrapping_add(1);
+        return;
+    }
+
     // 大卡片每帧更新（鼠标局部光源/凸透镜/按压厚度实时跟随）
     let card_hover = Hover { amount: st.hover, mx: st.mx, my: st.my, press: st.press };
     ui.set_card_tile(glass::render_card(&ctx, card_hover));
 
     // 其余玻璃 tile 不跟局部鼠标，分频到 ~10fps 刷新（hover 反馈由 Slint 交叉淡入即时呈现）；
     // 背景透明度或主题变化当帧立即刷新。
-    let bg_alpha_changed = (st.last_bg_alpha - bg_alpha).abs() > 0.0001;
-    if st.frame_idx % 3 == 0 || bg_alpha_changed || dark_changed {
+    if st.frame_idx % 3 == 0 || bg_alpha_changed || dark_changed || modal_changed {
         let (chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
         ui.set_chip_tile_0(chips[0].clone());
         ui.set_chip_tile_1(chips[1].clone());
