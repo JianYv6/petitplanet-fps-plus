@@ -185,7 +185,8 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
     // 弹窗打开时背景卡片被遮罩盖住，跳过大卡片/chips 重绘省 CPU，集中算弹窗液态玻璃
     if settings_open {
         if st.frame_idx % 3 == 0 || bg_alpha_changed || dark_changed || modal_changed {
-            ui.set_modal_glass_tile(glass::render_modal(&ctx));
+            let modal_ctx = glass::SceneField::build_modal(&st.bg);
+            ui.set_modal_glass_tile(glass::render_modal(&modal_ctx));
             let (chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
             ui.set_chip_tile_0(chips[0].clone());
             ui.set_chip_tile_1(chips[1].clone());

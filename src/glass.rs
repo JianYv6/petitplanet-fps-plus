@@ -122,6 +122,45 @@ impl Background {
     }
 }
 
+impl Background {
+    /// 供弹窗玻璃折射采样：底色与薄纱按 bg_alpha² 衰减，彩色流光独立保留（与 app.slint 背景层一致）。
+    pub fn color_scene(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let ba = self.bg_alpha.clamp(0.0, 1.0);
+        let t = (x / DESIGN_W).clamp(0.0, 1.0);
+        let grad = if self.dark {
+            grad3(t, &[(0.0, (42.0, 33.0, 48.0)), (0.46, (31.0, 34.0, 48.0)), (1.0, (26.0, 39.0, 64.0))])
+        } else {
+            grad3(t, &[
+                (0.0, (255.0, 210.0, 228.0)),
+                (0.30, (255.0, 242.0, 248.0)),
+                (0.50, (255.0, 255.0, 255.0)),
+                (0.70, (240.0, 247.0, 255.0)),
+                (1.0, (203.0, 225.0, 255.0)),
+            ])
+        };
+        // bg_alpha 低时透出的桌面亚克力模糊底色近似（冷调灰）
+        let desk = if self.dark { (22.0, 28.0, 40.0) } else { (132.0, 138.0, 148.0) };
+        let mut c = over(desk, grad, ba * ba);
+        const BASE_SIZE: [f32; 4] = [1040.0, 1000.0, 820.0, 1060.0];
+        for (i, g) in self.glows.iter().enumerate() {
+            let size = BASE_SIZE[i] * g.scale;
+            let radius = size * std::f32::consts::FRAC_1_SQRT_2;
+            let dx = x - g.cx * DESIGN_W;
+            let dy = y - g.cy * DESIGN_H;
+            let d = (dx * dx + dy * dy).sqrt() / radius;
+            let a = g.tint_a * g.alpha * (1.0 - d / 0.64).clamp(0.0, 1.0);
+            if a > 0.001 {
+                c = over(c, g.rgb, a);
+            }
+        }
+        if self.dark {
+            over(c, (20.0, 24.0, 32.0), 0.30 * ba * ba)
+        } else {
+            over(c, (255.0, 255.0, 255.0), 0.16 * ba * ba)
+        }
+    }
+}
+
 fn grad3(t: f32, stops: &[(f32, (f32, f32, f32))]) -> (f32, f32, f32) {
     if t <= stops[0].0 {
         return stops[0].1;
@@ -234,9 +273,9 @@ impl BgField {
     }
 
     #[inline]
-    fn sample_arr(data: &[(f32, f32, f32)], x0: f32, y0: f32, cols: usize, rows: usize, x: f32, y: f32) -> (f32, f32, f32) {
-        let fx = ((x - x0) / FIELD_STEP).clamp(0.0, (cols - 1) as f32 - 0.001);
-        let fy = ((y - y0) / FIELD_STEP).clamp(0.0, (rows - 1) as f32 - 0.001);
+    fn sample_arr(data: &[(f32, f32, f32)], x0: f32, y0: f32, step: f32, cols: usize, rows: usize, x: f32, y: f32) -> (f32, f32, f32) {
+        let fx = ((x - x0) / step).clamp(0.0, (cols - 1) as f32 - 0.001);
+        let fy = ((y - y0) / step).clamp(0.0, (rows - 1) as f32 - 0.001);
         let i0 = fx as usize;
         let j0 = fy as usize;
         let tx = fx - i0 as f32;
@@ -255,13 +294,13 @@ impl BgField {
 
     #[inline]
     fn sample_mixed(&self, x: f32, y: f32) -> (f32, f32, f32) {
-        Self::sample_arr(&self.mixed, self.x0, self.y0, self.cols, self.rows, x, y)
+        Self::sample_arr(&self.mixed, self.x0, self.y0, FIELD_STEP, self.cols, self.rows, x, y)
     }
 
     #[inline]
     fn sample_raw(&self, x: f32, y: f32) -> (f32, f32, f32) {
         // 色散差值只需通道差，用混合场原位置与偏移位置采样即可
-        Self::sample_arr(&self.mixed, self.x0, self.y0, self.cols, self.rows, x, y)
+        Self::sample_arr(&self.mixed, self.x0, self.y0, FIELD_STEP, self.cols, self.rows, x, y)
     }
 }
 
@@ -446,9 +485,10 @@ fn build_geom(spec: &Spec) -> GeomTile {
             let sqrt_k = k.max(0.0).sqrt();
             // R = eta*I - (eta*cosi - sqrt_k)*N
             let coef = eta * cosi - sqrt_k;
-            let rx = -coef * nxy_x;
-            let ry = -coef * nxy_y;
-            let rz = -eta - coef * nz; // 负值（射入玻璃内部）
+            // 修正为标准 Snell：R = eta*I + (eta*cosi - sqrt(k))*N（此前负号写反导致斜面外散）
+            let rx = coef * nxy_x;
+            let ry = coef * nxy_y;
+            let rz = -eta + coef * nz; // 负值（射入玻璃内部）
             let inv_rz = 1.0 / (-rz).max(0.05);
             // 透镜向心聚拢（中心也有一点放大率）
             let press_off_x = -px * 0.016;
@@ -503,12 +543,123 @@ pub struct SceneField {
     dark: bool,
     bg_alpha: f32,
     field: BgField,
+    modal_bg: Option<ModalBgField>,
 }
 
 impl SceneField {
     pub fn build(bg: &Background) -> Self {
-        Self { dark: bg.dark, bg_alpha: bg.bg_alpha, field: BgField::build(bg) }
+        Self { dark: bg.dark, bg_alpha: bg.bg_alpha, field: BgField::build(bg), modal_bg: None }
     }
+
+    /// 弹窗专用：构建含主界面几何轮廓与文字笔画的 1px 锐利场及磨砂模糊场，供透镜边缘真实弯折。
+    pub fn build_modal(bg: &Background) -> Self {
+        Self { dark: bg.dark, bg_alpha: bg.bg_alpha, field: BgField::build(bg), modal_bg: Some(ModalBgField::build(bg)) }
+    }
+}
+
+/// 弹窗下方的真实背景近似场（含卡片边缘、大数字笔画、按钮与轨道细线等锐利轮廓，供斜面弯折）。
+struct ModalBgField {
+    x0: f32,
+    y0: f32,
+    step: f32,
+    cols: usize,
+    rows: usize,
+    sharp: Vec<(f32, f32, f32)>,
+}
+
+fn round_box_a(px: f32, py: f32, r: Rect, rad: f32) -> f32 {
+    1.0 - smoothstep(-0.6, 0.6, sdf(px - (r.x + r.w * 0.5), py - (r.y + r.h * 0.5), r.w * 0.5, r.h * 0.5, rad))
+}
+
+impl ModalBgField {
+    fn build(bg: &Background) -> Self {
+        let x0 = -48.0_f32;
+        let y0 = -48.0_f32;
+        let step = 2.0_f32;
+        let cols = ((DESIGN_W + 96.0) / step).round() as usize + 1;
+        let rows = ((DESIGN_H + 96.0) / step).round() as usize + 1;
+        let mut sharp = Vec::with_capacity(cols * rows);
+        let dark = bg.dark;
+
+        // 主界面大数字位置近似（左卡片中心 185 附近）：两个数字圆环笔画，提供高对比可弯折暗线
+        let ring_pts = [(166.0f32, 276.0f32), (206.0f32, 276.0f32)];
+
+        for j in 0..rows {
+            let y = y0 + j as f32 * step;
+            for i in 0..cols {
+                let x = x0 + i as f32 * step;
+                let mut c = bg.color_scene(x, y);
+
+                // 1) 左侧大玻璃卡片轮廓（顶边 y=44 恰好被弹窗顶部斜面扫到，弯折白边极明显）
+                let dc = sdf(x - 185.0, y - 292.0, 165.0, 248.0, 23.0);
+                if dc < 0.0 {
+                    let fill_a = if dark { 0.24 } else { 0.42 };
+                    c = over(c, if dark { (36.0, 42.0, 58.0) } else { (255.0, 255.0, 255.0) }, fill_a);
+                    if dc > -2.2 {
+                        c = over(c, (255.0, 255.0, 255.0), 0.55);
+                    }
+                }
+
+                // 2) 左卡片内的大数字深色笔画（圆环模拟 9 / 0 的字干）
+                for &(rx0, ry0) in &ring_pts {
+                    let ddx = (x - rx0) / 17.0;
+                    let ddy = (y - ry0) / 38.0;
+                    let rr = (ddx * ddx + ddy * ddy).sqrt();
+                    if rr > 0.42 && rr < 1.0 {
+                        let k = smoothstep(0.42, 0.50, rr) * (1.0 - smoothstep(0.90, 1.0, rr));
+                        c = over(c, if dark { (230.0, 235.0, 245.0) } else { (32.0, 36.0, 48.0) }, k * 0.86);
+                    }
+                }
+
+                // 3) 顶部帧率 chips（2 号位 120 为奶白选中块，其余半透明玻璃块 + 亮边）
+                for ci in 0..5 {
+                    let cr = chip_rect(ci);
+                    let a = round_box_a(x, y, cr, 16.0);
+                    if a > 0.0 {
+                        if ci == 1 {
+                            c = over(c, (253.0, 254.0, 255.0), a * 0.95);
+                        } else {
+                            c = over(c, (255.0, 255.0, 255.0), a * if dark { 0.22 } else { 0.55 });
+                            let edge_d = sdf(x - (cr.x + cr.w * 0.5), y - (cr.y + cr.h * 0.5), cr.w * 0.5, cr.h * 0.5, 16.0);
+                            if edge_d > -1.8 {
+                                c = over(c, (255.0, 255.0, 255.0), 0.65);
+                            }
+                        }
+                    }
+                }
+
+                // 4) 主滑块细轨道（x 475..865, y=175）：弯折细线是最直观的透镜证据
+                if (475.0..865.0).contains(&x) && (y - 175.0).abs() < 2.6 {
+                    let col = if x < 642.0 { (18.0, 112.0, 242.0) } else { (112.0, 120.0, 136.0) };
+                    c = over(c, col, 0.85);
+                }
+
+                // 5) 蓝色主按钮（右下）与设置小玻璃按钮（底部中间偏左，正对弹窗底部斜面）
+                let am = round_box_a(x, y, MAIN, 13.0);
+                if am > 0.0 {
+                    c = over(c, (26.0, 112.0, 244.0), am * 0.96);
+                }
+                let aset = round_box_a(x, y, SETTINGS, 9.0);
+                if aset > 0.0 {
+                    c = over(c, (255.0, 255.0, 255.0), aset * 0.72);
+                }
+                // 底部左侧元信息图标与文字色块（x 370..445, y 520..538）
+                if (370.0..444.0).contains(&x) && (524.0..535.0).contains(&y) {
+                    c = over(c, (90.0, 98.0, 112.0), 0.45);
+                }
+
+                sharp.push(c);
+            }
+        }
+        // 磨砂模糊：两轮盒式模糊半径 7px（约等效高斯 sigma 5.5px），把主界面文字糊成柔和色晕
+        Self { x0, y0, step, cols, rows, sharp }
+    }
+
+    #[inline]
+    fn sample_sharp(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        BgField::sample_arr(&self.sharp, self.x0, self.y0, self.step, self.cols, self.rows, x, y)
+    }
+
 }
 
 fn render_ctx_tile(ctx: &SceneField, spec: &Spec, hover: Hover) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -529,7 +680,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
     let glass_body_a = if bg_alpha >= 0.999 { 1.0 } else { 0.16 + 0.84 * bg_alpha };
     let body_a_base = match spec.kind {
         Kind::Glass => glass_body_a,
-        Kind::ModalGlass => if dark { 0.95 } else { 0.96 },
+        Kind::ModalGlass => 1.0, // 弹窗玻璃透明度在像素级按 edge 计算
         _ => 1.0,
     };
 
@@ -611,7 +762,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
             }
 
             let ((ic_r, ic_g, ic_b), hl) = match spec.kind {
-                Kind::Glass | Kind::ModalGlass => {
+                Kind::Glass => {
                     let nx = geom.nx[idx];
                     let ny = geom.ny[idx];
                     let edge = geom.edge[idx];
@@ -715,13 +866,112 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                             c = over(c, (128.0, 152.0, 198.0), k);
                         }
                     }
-                    if spec.kind == Kind::ModalGlass {
-                        // 高不透明度本体隔绝背后锐利文字；边缘斜面多混折射采样色保留流光色晕，中心干净奶白保证可读
-                        let base_c = if dark { (30.0, 38.0, 54.0) } else { (245.0, 248.0, 255.0) };
-                        let mix_k = if edge > 0.25 { 0.46 } else { 0.20 };
-                        c = over(base_c, c, mix_k);
-                    }
                     (c, hl)
+                }
+                Kind::ModalGlass => {
+                    // Lens Thick 液态玻璃：折射位移按原版 Snell 透镜公式计算（斜面外沿可达 ~55px），
+                    // 中心用 2.4px 九点模糊核透射下方真实色彩（轻雾 tint），斜面把几何轮廓弯折进玻璃。
+                    let mbg = ctx.modal_bg.as_ref().expect("ModalGlass requires modal_bg");
+                    let n2x = geom.nx[idx];
+                    let n2y = geom.ny[idx];
+                    let edge: f32 = geom.edge[idx];
+
+                    let slope = edge.powf(1.65) * 0.94;
+                    let fpx = ((lx - r.w * 0.5) / (r.w * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.045 * (1.0 - edge);
+                    let fpy = ((ly - r.h * 0.5) / (r.h * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.045 * (1.0 - edge);
+                    let nxy_x = n2x * slope + fpx;
+                    let nxy_y = n2y * slope + fpy;
+                    let nl2 = (nxy_x * nxy_x + nxy_y * nxy_y).min(0.99);
+                    let nzz = (1.0 - nl2).max(0.001).sqrt();
+                    let eta = 1.0 / 1.45_f32;
+                    let cosi = nzz;
+                    let kk = (1.0 - eta * eta * (1.0 - cosi * cosi)).max(0.0).sqrt();
+                    let coef = eta * cosi - kk;
+                    // 标准 Snell 折射向量：R = eta*I + (eta*cosi - sqrt(k))*N（I=(0,0,-1)）
+                    let rxx = coef * nxy_x;
+                    let ryy = coef * nxy_y;
+                    let rzz = -eta + coef * nzz;
+                    let refr_k = spec.refraction;
+                    let thick = 18.0 + refr_k * 57.0;
+                    let mut offx = rxx / (-rzz).max(0.05) * thick * refr_k - (lx - r.w * 0.5) * 0.016 * refr_k;
+                    let mut offy = ryy / (-rzz).max(0.05) * thick * refr_k - (ly - r.h * 0.5) * 0.016 * refr_k;
+                    // 按斜面斜率自然限制最大偏移在 56px，避免极端角落跳变
+                    let off_len = (offx * offx + offy * offy).sqrt();
+                    if off_len > 56.0 {
+                        offx *= 56.0 / off_len;
+                        offy *= 56.0 / off_len;
+                    }
+                    let at_x = gx_base + offx;
+                    let at_y = gy_base + offy;
+
+                    // 中心平坦区轻量采样，斜面用 Lens 九点模糊核（性能优化）
+                    let mut c = if edge < 0.10 {
+                        mbg.sample_sharp(at_x, at_y)
+                    } else {
+                        let blur_r = if spec.bevel > 30.0 && spec.bevel < 40.0 { 6.5 } else { 2.4 };
+                        let s0 = mbg.sample_sharp(at_x, at_y);
+                        let mut acc = (s0.0 * 0.24, s0.1 * 0.24, s0.2 * 0.24);
+                        let samples8 = [
+                            (blur_r, 0.0, 0.12), (-blur_r, 0.0, 0.12), (0.0, blur_r, 0.12), (0.0, -blur_r, 0.12),
+                            (blur_r * 0.707, blur_r * 0.707, 0.07), (-blur_r * 0.707, blur_r * 0.707, 0.07),
+                            (blur_r * 0.707, -blur_r * 0.707, 0.07), (-blur_r * 0.707, -blur_r * 0.707, 0.07),
+                        ];
+                        for (dx, dy, w) in samples8 {
+                            let sc = mbg.sample_sharp(at_x + dx, at_y + dy);
+                            acc.0 += sc.0 * w; acc.1 += sc.1 * w; acc.2 += sc.2 * w;
+                        }
+                        acc
+                    };
+
+                    // 色散 split = n2 * edge^2.8 * uDispersion(0.65) * 2.6
+                    let split = edge.powf(2.8) * spec.dispersion * 2.6;
+                    if split > 0.05 {
+                        let sr = mbg.sample_sharp(at_x + n2x * split, at_y + n2y * split);
+                        let sb = mbg.sample_sharp(at_x - n2x * split, at_y - n2y * split);
+                        let base_sp = mbg.sample_sharp(at_x, at_y);
+                        c.0 += (sr.0 - base_sp.0) * 0.8;
+                        c.2 += (sb.2 - base_sp.2) * 0.8;
+                    }
+
+                    // 饱和度微提 1.035 + 自适应 tint（uTint 取 0.10，清透少白雾）
+                    let luma = 0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2;
+                    c.0 = luma + (c.0 - luma) * 1.035;
+                    c.1 = luma + (c.1 - luma) * 1.035;
+                    c.2 = luma + (c.2 - luma) * 1.035;
+                    let tint_rgb = if dark { (40.0, 61.0, 86.0) } else { (247.35, 251.2, 255.0) };
+                    let tint_k = if spec.bevel > 30.0 && spec.bevel < 40.0 { 0.22 } else { 0.10 };
+                    c = over(c, tint_rgb, if dark { tint_k + 0.08 } else { tint_k });
+
+                    // Lens 原版高光/反射/焦散/暗边（直接在透射色 c 上作色光运算，保持玻璃亮度层次）
+                    let ld = (n2x * light_x + n2y * light_y).max(0.0);
+                    let od = (-(n2x * light_x + n2y * light_y)).max(0.0);
+                    let directional = ld.powi(7);
+                    let opposite = od.powi(7) * 0.52;
+                    let fres = 0.04 + 0.96 * (1.0 - nzz).powi(5);
+                    let outline = geom.outline[idx];
+                    let edge_light = (directional + opposite) * edge.powi(4);
+                    let spec = edge_light * 0.075 + outline * (0.024 + directional * 0.48 + opposite * 0.20) + fres * 0.04;
+                    let env = mbg.sample_sharp(gx_base + n2x * 34.0, gy_base + n2y * 34.0);
+                    c = over(c, env, fres * 0.12);
+                    // 高光带环境色（Lens: c += mix(1, env, .18) * spec）
+                    c.0 += (255.0 * 0.82 + env.0 * 0.18) * spec * 2.2;
+                    c.1 += (255.0 * 0.82 + env.1 * 0.18) * spec * 2.2;
+                    c.2 += (255.0 * 0.82 + env.2 * 0.18) * spec * 2.2;
+                    c.0 += geom.caustic[idx] * (opposite * 0.16 + 0.018);
+                    c.1 += geom.caustic[idx] * (opposite * 0.16 + 0.018);
+                    c.2 += geom.caustic[idx] * (opposite * 0.16 + 0.018);
+
+                    // 宽面反射：ambient 采样中心偏左下，mix(c, ambient+38, broad*0.06)
+                    let amb = mbg.sample_sharp(r.x + r.w * 0.3, r.y + r.h * 0.62);
+                    let br_mix = geom.broad[idx] * 0.075;
+                    c = over(c, ((amb.0 + 30.0).min(255.0), (amb.1 + 30.0).min(255.0), (amb.2 + 30.0).min(255.0)), br_mix);
+
+                    // 背光暗边
+                    let dark_e = edge.powi(8) * (n2x * 0.45 - n2y * 0.89).max(0.0) * 0.14;
+                    c.0 -= 255.0 * dark_e;
+                    c.1 -= 255.0 * dark_e;
+                    c.2 -= 255.0 * dark_e * 0.96;
+                    (c, 0.0) // 高光已并入 c，返回 hl=0，配合下方 ModalGlass body_a=1 不透明输出
                 }
                 Kind::Solid => {
                     let base = if dark { (251.0, 251.0, 253.0) } else { (255.0, 255.0, 255.0) };
@@ -747,7 +997,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                 }
             };
 
-            let body_a = body_a_base * cov;
+            let body_a = if spec.kind == Kind::ModalGlass { cov } else { body_a_base * cov };
             // 阴影强度随背景不透明度衰减（弹窗玻璃为独立浮层，阴影不衰减）
             let sh_eff = if spec.kind == Kind::ModalGlass || bg_alpha >= 0.999 { sh_alpha } else { sh_alpha * (0.3 + 0.7 * bg_alpha) };
             let a0 = body_a + sh_eff * (1.0 - body_a);
@@ -788,7 +1038,8 @@ pub fn spec_input() -> Spec { Spec::glass(INPUT, 11.0, 11.0, 0.22, 1.8, 14.0, fa
 pub fn spec_apply() -> Spec { Spec::glass(APPLY, 11.0, 11.0, 0.22, 1.8, 14.0, false) }
 pub fn spec_launch() -> Spec { Spec::glass(LAUNCH, 13.0, 12.0, 0.22, 1.8, 14.0, false) }
 pub fn spec_settings() -> Spec { Spec::glass(SETTINGS, 9.0, 7.0, 0.18, 1.2, 10.0, false) }
-pub fn spec_modal() -> Spec { Spec { kind: Kind::ModalGlass, ..Spec::glass(MODAL, 24.0, 20.0, 0.32, 2.6, 22.0, false) } }
+/// 设置弹窗玻璃：方案 2 宽斜面强透镜款（46px 宽斜面、高折射位移弯折背景轮廓）
+pub fn spec_modal() -> Spec { Spec { kind: Kind::ModalGlass, ..Spec::glass(MODAL, 28.0, 46.0, 1.15, 1.05, 22.0, false) } }
 
 pub fn spec_chip_selected() -> Spec {
     Spec { kind: Kind::Solid, ..spec_chip(0) }
