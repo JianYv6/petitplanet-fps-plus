@@ -26,7 +26,8 @@ pub struct Config {
     pub auto_exit: bool,
     /// 目标帧率上限（默认 120）。
     pub target_fps: u32,
-    /// 整窗不透明度百分比（40..100，默认 100 完全不透明）。
+    /// 背景 UI（底色渐变与流光）不透明度百分比（0..100，默认 100 完全不透明）。
+    /// 仅作用于背景层，文字图标与玻璃控件始终清晰；调低时透出系统亚克力模糊背景。
     pub window_opacity: u32,
 }
 
@@ -167,7 +168,7 @@ pub fn parse(text: &str) -> Config {
             }
             "window_opacity" => {
                 if let Ok(p) = val.parse::<u32>() {
-                    cfg.window_opacity = p.clamp(40, 100);
+                    cfg.window_opacity = p.clamp(0, 100);
                 }
             }
             _ => {}
@@ -193,7 +194,7 @@ window_opacity={}\r\n",
         cfg.minimize_on_launch,
         cfg.auto_exit,
         target,
-        cfg.window_opacity.clamp(40, 100)
+        cfg.window_opacity.clamp(0, 100)
     )
 }
 
@@ -261,7 +262,8 @@ unknown_key = foo
     #[test]
     fn opacity_defaults_and_clamps() {
         assert_eq!(Config::default().window_opacity, 100);
-        assert_eq!(parse("window_opacity = 10\n").window_opacity, 40);
+        assert_eq!(parse("window_opacity = 10\n").window_opacity, 10);
+        assert_eq!(parse("window_opacity = 0\n").window_opacity, 0);
         assert_eq!(parse("window_opacity = 999\n").window_opacity, 100);
         assert_eq!(parse("window_opacity = abc\n").window_opacity, 100);
         let mut cfg = Config::default();

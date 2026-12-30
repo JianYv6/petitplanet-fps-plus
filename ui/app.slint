@@ -96,28 +96,28 @@ component GlassChip inherits Rectangle {
     visual := Rectangle {
         width: parent.width;
         height: parent.height;
-        transform-scale-x: ta.pressed ? 1.03 : (ta.has-hover && !root.selected ? 1.03 : 1.0);
-        transform-scale-y: ta.pressed ? 0.93 : (ta.has-hover && !root.selected ? 1.03 : 1.0);
-        animate transform-scale-x { duration: ta.pressed ? 90ms : 380ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
-        animate transform-scale-y { duration: ta.pressed ? 90ms : 380ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
+        transform-scale-x: ta.pressed ? 1.06 : (ta.has-hover && !root.selected ? 1.025 : 1.0);
+        transform-scale-y: ta.pressed ? 0.91 : (ta.has-hover && !root.selected ? 1.025 : 1.0);
+        animate transform-scale-x { duration: ta.pressed ? 110ms : 420ms; easing: cubic-bezier(0.28, 1.68, 0.52, 1); }
+        animate transform-scale-y { duration: ta.pressed ? 110ms : 420ms; easing: cubic-bezier(0.28, 1.68, 0.52, 1); }
 
         Image {
-            x: -12px; y: -12px;
-            width: parent.width + 24px; height: parent.height + 24px;
+            x: -14px; y: -14px;
+            width: parent.width + 28px; height: parent.height + 28px;
             source: root.tile; image-fit: fill;
             opacity: root.selected || ta.has-hover ? 0 : 1;
             animate opacity { duration: 160ms; easing: ease-out; }
         }
         Image {
-            x: -12px; y: -12px;
-            width: parent.width + 24px; height: parent.height + 24px;
+            x: -14px; y: -14px;
+            width: parent.width + 28px; height: parent.height + 28px;
             source: root.tile-hover; image-fit: fill;
             opacity: !root.selected && ta.has-hover ? 1 : 0;
             animate opacity { duration: 160ms; easing: ease-out; }
         }
         Image {
-            x: -12px; y: -12px;
-            width: parent.width + 24px; height: parent.height + 24px;
+            x: -14px; y: -14px;
+            width: parent.width + 28px; height: parent.height + 28px;
             source: ta.has-hover ? root.tile-selected-hover : root.tile-selected;
             image-fit: fill;
             opacity: root.selected ? 1 : 0;
@@ -234,9 +234,10 @@ export component AppWindow inherits Window {
     default-font-size: 13px;
     no-frame: true;
 
-    // 窗口整体不透明：流光底自己绘制，不依赖系统亚克力
+    // 窗口本身逐像素透明：背景层不透明度由 window-opacity 独立控制，
+    // 文字、图标、玻璃与按钮保持不透明；背景调低时透出 DWM 亚克力模糊桌面。
     in-out property <bool> is-backdrop-active: false;
-    background: Theme.base;
+    background: transparent;
 
     // 高分屏补偿：整套界面按此系数整体放大
     in-out property <float> ui-scale: 1;
@@ -269,7 +270,7 @@ export component AppWindow inherits Window {
     in-out property <string> settings-tip: "";
     in-out property <bool> settings-tip-error: false;
 
-    // 整窗不透明度（40..100，Win32 分层窗口实时生效）
+    // 背景 UI 不透明度（0..100，仅作用于底色与流光层，实时生效并自动保存）
     in-out property <int> window-opacity: 100;
 
     // ── 液态玻璃 tile（Rust 折射渲染器每帧写入）──
@@ -343,7 +344,8 @@ export component AppWindow inherits Window {
     // 大卡片 hover：鼠标局部坐标 + 进出（驱动柔光斑弹簧跟随与局部折射增强）
     callback card-hover-move(float, float);
     callback card-hover-changed(bool);
-    // 整窗透明度调节（实时生效并自动保存）
+    callback card-press-changed(bool);
+    // 背景不透明度调节（实时生效并自动保存）
     callback opacity-changed(int);
 
     // 未缩放的设计尺寸，整体用 transform-scale 放大后居中
@@ -359,44 +361,51 @@ export component AppWindow inherits Window {
         transform-scale: root.ui-scale;
         clip: true;
 
-        // ── 常驻底色：左粉 / 中白 / 右蓝。光团全飘到画外时也守得住构图 ──
+        // ── 背景层（底色渐变 + 流光 + 薄纱）：整层 opacity 只调背景，文字与卡片不受影响 ──
         Rectangle {
             width: 100%; height: 100%;
-            background: Theme.base-gradient;
-        }
-        // ── 流动彩光：颜色随横向位置插值（左粉→淡紫→右蓝），光团只管往右漂 ──
-        Glow {
-            cx: root.g1x; cy: root.g1y;
-            size: 1040px * root.g1s;
-            tint: root.g1t;
-            fade: root.g1t.with-alpha(0);
-            opacity: root.g1a;
-        }
-        Glow {
-            cx: root.g2x; cy: root.g2y;
-            size: 1000px * root.g2s;
-            tint: root.g2t;
-            fade: root.g2t.with-alpha(0);
-            opacity: root.g2a;
-        }
-        Glow {
-            cx: root.g3x; cy: root.g3y;
-            size: 820px * root.g3s;
-            tint: Theme.glow-white;
-            fade: rgba(255, 255, 255, 0.0);
-            opacity: root.g3a;
-        }
-        Glow {
-            cx: root.g4x; cy: root.g4y;
-            size: 1060px * root.g4s;
-            tint: root.g4t;
-            fade: root.g4t.with-alpha(0);
-            opacity: root.g4a;
-        }
-        // ── 极薄白纱，压一点彩度保证文字可读 ──
-        Rectangle {
-            width: 100%; height: 100%;
-            background: Theme.veil;
+            background: transparent;
+            opacity: root.window-opacity / 100.0;
+
+            // ── 常驻底色：左粉 / 中白 / 右蓝。光团全飘到画外时也守得住构图 ──
+            Rectangle {
+                width: 100%; height: 100%;
+                background: Theme.base-gradient;
+            }
+            // ── 流动彩光：颜色随横向位置插值（左粉→淡紫→右蓝），光团只管往右漂 ──
+            Glow {
+                cx: root.g1x; cy: root.g1y;
+                size: 1040px * root.g1s;
+                tint: root.g1t;
+                fade: root.g1t.with-alpha(0);
+                opacity: root.g1a;
+            }
+            Glow {
+                cx: root.g2x; cy: root.g2y;
+                size: 1000px * root.g2s;
+                tint: root.g2t;
+                fade: root.g2t.with-alpha(0);
+                opacity: root.g2a;
+            }
+            Glow {
+                cx: root.g3x; cy: root.g3y;
+                size: 820px * root.g3s;
+                tint: Theme.glow-white;
+                fade: rgba(255, 255, 255, 0.0);
+                opacity: root.g3a;
+            }
+            Glow {
+                cx: root.g4x; cy: root.g4y;
+                size: 1060px * root.g4s;
+                tint: root.g4t;
+                fade: root.g4t.with-alpha(0);
+                opacity: root.g4a;
+            }
+            // ── 极薄白纱，压一点彩度保证文字可读 ──
+            Rectangle {
+                width: 100%; height: 100%;
+                background: Theme.veil;
+            }
         }
 
         // ── 标题栏 ──
@@ -414,17 +423,25 @@ export component AppWindow inherits Window {
         GlassSurface {
             x: 20px; y: 44px;
             width: 330px; height: 496px;
-            margin: 22px;
+            margin: 24px;
             tile: root.card-tile;
 
             // hover 追踪：柔光斑弹簧跟随 + 近鼠标侧亮边/折射增强
             card-ta := TouchArea {
                 mouse-cursor: default;
-                moved => {
-                    root.card-hover-move(self.mouse-x / 1px, self.mouse-y / 1px);
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.move) {
+                        root.card-hover-move(self.mouse-x / 1px, self.mouse-y / 1px);
+                    }
                 }
                 changed has-hover => {
                     root.card-hover-changed(self.has-hover);
+                    if (self.has-hover) {
+                        root.card-hover-move(self.mouse-x / 1px, self.mouse-y / 1px);
+                    }
+                }
+                changed pressed => {
+                    root.card-press-changed(self.pressed);
                 }
             }
 
@@ -600,7 +617,7 @@ export component AppWindow inherits Window {
         GlassSurface {
             x: 422px + root.shake-x; y: 204px;
             width: 120px; height: 36px;
-            margin: 12px;
+            margin: 14px;
             tile: root.input-tile;
 
             Path {
@@ -648,7 +665,7 @@ export component AppWindow inherits Window {
         GlassSurface {
             x: 552px; y: 204px;
             width: 72px; height: 36px;
-            margin: 12px;
+            margin: 14px;
             tile: root.apply-tile;
 
             apply-visual := Rectangle {
@@ -658,8 +675,8 @@ export component AppWindow inherits Window {
                 animate transform-scale-x { duration: apply-ta.pressed ? 90ms : 380ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
                 animate transform-scale-y { duration: apply-ta.pressed ? 90ms : 380ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
                 Image {
-                    x: -12px; y: -12px;
-                    width: parent.width + 24px; height: parent.height + 24px;
+                    x: -14px; y: -14px;
+                    width: parent.width + 28px; height: parent.height + 28px;
                     source: root.apply-hover-tile; image-fit: fill;
                     opacity: apply-ta.has-hover ? 1 : 0;
                     animate opacity { duration: 160ms; }
@@ -1063,28 +1080,28 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // 整窗透明度：实时生效并自动保存
+                    // 背景不透明度：仅调背景，文字图标保持清晰，实时生效并自动保存
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             spacing: 2px;
                             horizontal-stretch: 1;
                             Text {
-                                text: "窗口透明度";
+                                text: "背景不透明度";
                                 font-family: "MiSans";
                                 font-weight: 600;
                                 font-size: 13px;
                                 color: Theme.text;
                             }
                             Text {
-                                text: "整个窗口的不透明度，拖动实时生效并自动保存";
+                                text: "仅调背景与流光，文字图标保持清晰；调低后透出亚克力模糊背景";
                                 font-size: 11px;
                                 color: Theme.text-weak;
                             }
                         }
                         Slider {
                             width: 130px;
-                            minimum: 40;
+                            minimum: 0;
                             maximum: 100;
                             value: root.window-opacity;
                             changed(v) => {

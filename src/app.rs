@@ -33,11 +33,17 @@ struct GlassState {
     bg: Background,
     static_dark: Option<bool>,
     hover: f32,
+    hover_v: f32,
     hover_target: f32,
+    press: f32,
+    press_v: f32,
+    press_target: f32,
     mx: f32,
     my: f32,
     mx_target: f32,
     my_target: f32,
+    frame_idx: u64,
+    last_bg_alpha: f32,
     roll_t: f32,
     roll_active: bool,
     shake_t: f32,
@@ -51,17 +57,36 @@ impl GlassState {
             bg: Background::new(dark),
             static_dark: None,
             hover: 0.0,
+            hover_v: 0.0,
             hover_target: 0.0,
+            press: 0.0,
+            press_v: 0.0,
+            press_target: 0.0,
             mx: -999.0,
             my: -999.0,
             mx_target: -999.0,
             my_target: -999.0,
+            frame_idx: 0,
+            last_bg_alpha: -1.0,
             roll_t: 1.0,
             roll_active: false,
             shake_t: 1.0,
             shake_active: false,
             error_clear_at: None,
         }
+    }
+}
+
+/// 阻尼弹簧积分（Qyin 模型：a = ω²(target - x) - 2ζω·v，子步长 ≤ 1/240s 保证任意帧率下稳定收敛）
+fn spring_step(x: &mut f32, v: &mut f32, target: f32, omega: f32, zeta: f32, dt: f32) {
+    let mut remaining = dt.clamp(0.0, 0.1);
+    let h_max = 1.0 / 240.0;
+    while remaining > 1e-6 {
+        let h = remaining.min(h_max);
+        let a = omega * omega * (target - *x) - 2.0 * zeta * omega * *v;
+        *v += a * h;
+        *x += *v * h;
+        remaining -= h;
     }
 }
 
@@ -96,6 +121,8 @@ fn push_glow_props(ui: &AppWindow, out: &[(f32, f32, f32, f32); 4]) {
 fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 4], dt: f32) {
     let dark = ui.global::<Theme>().get_dark();
     st.bg.dark = dark;
+    let bg_alpha = ui.get_window_opacity().clamp(0, 100) as f32 / 100.0;
+    st.bg.bg_alpha = bg_alpha;
     let ca = if dark { 0.34 } else { 0.92 };
     for i in 0..4 {
         let (x, y, s, a) = out[i];
@@ -105,7 +132,6 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
         g.scale = s;
         g.alpha = a;
         if i == 2 {
-            // 第三团固定白光（Theme.glow-white）
             g.rgb = (255.0, 255.0, 255.0);
             g.tint_a = if dark { 0.10 } else { 0.52 };
         } else {
@@ -114,43 +140,62 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
             g.tint_a = ca;
         }
     }
-    // hover 弹簧：指数平滑近似（~70ms 滞后 / 90ms 淡入淡出）
-    let k = 1.0 - (-dt / 0.07).exp();
+
+    // hover / press 使用物理弹簧（阻尼比 0.78 接近 Qyin 默认手感，无多余抖动）
+    spring_step(&mut st.hover, &mut st.hover_v, st.hover_target, 24.0, 0.78, dt);
+    spring_step(&mut st.press, &mut st.press_v, st.press_target, 28.0, 0.78, dt);
+    if st.hover_target > 0.5 && st.mx < -100.0 && st.mx_target >= 0.0 {
+        st.mx = st.mx_target;
+        st.my = st.my_target;
+    }
+    let k = 1.0 - (-dt / 0.055).exp();
     st.mx += (st.mx_target - st.mx) * k;
     st.my += (st.my_target - st.my) * k;
-    let kh = 1.0 - (-dt / 0.09).exp();
-    st.hover += (st.hover_target - st.hover) * kh;
 
-    if st.static_dark != Some(dark) {
-        let s = glass::render_static(&st.bg);
-        ui.set_chip_selected(s.chip_selected.clone());
-        ui.set_chip_selected_hover(s.chip_selected_hover.clone());
-        ui.set_launch_hover_tile(s.launch_hover.clone());
-        ui.set_main_tile(s.main.clone());
-        ui.set_main_hover_tile(s.main_hover.clone());
-        ui.set_main_run_tile(s.main_run.clone());
-        ui.set_main_run_hover_tile(s.main_run_hover.clone());
+    let ctx = glass::SceneField::build(&st.bg);
+
+    // 静态实色 tile 与 hover 预设 tile 只在主题切换时重算（原先每帧重算 5 张 chip_hover 纯属浪费）
+    let dark_changed = st.static_dark != Some(dark);
+    if dark_changed {
+        let s = glass::render_static(&ctx);
+        ui.set_chip_selected(s.chip_selected);
+        ui.set_chip_selected_hover(s.chip_selected_hover);
+        ui.set_chip_hover_0(s.chip_hover[0].clone());
+        ui.set_chip_hover_1(s.chip_hover[1].clone());
+        ui.set_chip_hover_2(s.chip_hover[2].clone());
+        ui.set_chip_hover_3(s.chip_hover[3].clone());
+        ui.set_chip_hover_4(s.chip_hover[4].clone());
+        ui.set_apply_hover_tile(s.apply_hover);
+        ui.set_launch_hover_tile(s.launch_hover);
+        ui.set_main_tile(s.main);
+        ui.set_main_hover_tile(s.main_hover);
+        ui.set_main_run_tile(s.main_run);
+        ui.set_main_run_hover_tile(s.main_run_hover);
+        ui.set_settings_hover_tile(s.settings_hover);
         st.static_dark = Some(dark);
     }
 
-    let t = glass::render_glass(&st.bg, Hover { amount: st.hover, mx: st.mx, my: st.my });
-    ui.set_card_tile(t.card);
-    ui.set_chip_tile_0(t.chip[0].clone());
-    ui.set_chip_tile_1(t.chip[1].clone());
-    ui.set_chip_tile_2(t.chip[2].clone());
-    ui.set_chip_tile_3(t.chip[3].clone());
-    ui.set_chip_tile_4(t.chip[4].clone());
-    ui.set_chip_hover_0(t.chip_hover[0].clone());
-    ui.set_chip_hover_1(t.chip_hover[1].clone());
-    ui.set_chip_hover_2(t.chip_hover[2].clone());
-    ui.set_chip_hover_3(t.chip_hover[3].clone());
-    ui.set_chip_hover_4(t.chip_hover[4].clone());
-    ui.set_input_tile(t.input);
-    ui.set_apply_tile(t.apply);
-    ui.set_apply_hover_tile(t.apply_hover);
-    ui.set_launch_tile(t.launch);
-    ui.set_settings_tile(t.settings);
-    ui.set_settings_hover_tile(t.settings_hover);
+    // 大卡片每帧更新（鼠标局部光源/凸透镜/按压厚度实时跟随）
+    let card_hover = Hover { amount: st.hover, mx: st.mx, my: st.my, press: st.press };
+    ui.set_card_tile(glass::render_card(&ctx, card_hover));
+
+    // 其余玻璃 tile 不跟局部鼠标，分频到 ~10fps 刷新（hover 反馈由 Slint 交叉淡入即时呈现）；
+    // 背景透明度或主题变化当帧立即刷新。
+    let bg_alpha_changed = (st.last_bg_alpha - bg_alpha).abs() > 0.0001;
+    if st.frame_idx % 3 == 0 || bg_alpha_changed || dark_changed {
+        let (chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
+        ui.set_chip_tile_0(chips[0].clone());
+        ui.set_chip_tile_1(chips[1].clone());
+        ui.set_chip_tile_2(chips[2].clone());
+        ui.set_chip_tile_3(chips[3].clone());
+        ui.set_chip_tile_4(chips[4].clone());
+        ui.set_input_tile(input);
+        ui.set_apply_tile(apply);
+        ui.set_launch_tile(launch);
+        ui.set_settings_tile(settings);
+        st.last_bg_alpha = bg_alpha;
+    }
+    st.frame_idx = st.frame_idx.wrapping_add(1);
 }
 
 /// 目标帧率变更 + 数字滚轮动效（200ms 旧数上滑/新数下滑）
@@ -255,7 +300,7 @@ pub fn run() {
     ui.set_minimize_on_launch(initial_cfg.minimize_on_launch);
     ui.set_auto_exit(initial_cfg.auto_exit);
     ui.set_game_path(SharedString::from(initial_cfg.game_path.as_str()));
-    ui.set_window_opacity(initial_cfg.window_opacity.clamp(40, 100) as i32);
+    ui.set_window_opacity(initial_cfg.window_opacity.clamp(0, 100) as i32);
 
     // ---- 液态玻璃：渲染状态 + 动效小定时器 + 流光初值（首帧即有 tile）----
     let glass_state = Rc::new(RefCell::new(GlassState::new(dark)));
@@ -898,7 +943,7 @@ pub fn run() {
         anim_fx.stop();
     }
 
-    // ---- 大卡片 hover：柔光斑弹簧跟随 + 近鼠标侧亮边/折射增强 ----
+    // ---- 大卡片 hover：局部凸透镜 + 光源方向柔光斑跟随 + 按压厚度弹簧 ----
     {
         let gs = Rc::clone(&glass_state);
         ui.on_card_hover_move(move |x, y| {
@@ -911,6 +956,12 @@ pub fn run() {
         let gs = Rc::clone(&glass_state);
         ui.on_card_hover_changed(move |inside| {
             gs.borrow_mut().hover_target = if inside { 1.0 } else { 0.0 };
+        });
+    }
+    {
+        let gs = Rc::clone(&glass_state);
+        ui.on_card_press_changed(move |pressed| {
+            gs.borrow_mut().press_target = if pressed { 1.0 } else { 0.0 };
         });
     }
 
@@ -932,7 +983,7 @@ pub fn run() {
         }
         ui.on_opacity_changed(move |v| {
             let Some(u) = weak.upgrade() else { return };
-            let p = (v as u32).clamp(40, 100);
+            let p = (v as u32).clamp(0, 100);
             u.set_window_opacity(p as i32);
             platform::set_window_opacity(hwnd_cell.load(Ordering::SeqCst), p);
             cfg_cell.borrow_mut().window_opacity = p;

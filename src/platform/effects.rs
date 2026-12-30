@@ -1,4 +1,4 @@
-//! 视觉特效模块：配置 Slint 窗口背景透明度与 DWM Mica/Acrylic 联动
+//! 视觉特效模块：配置窗口逐像素 alpha 背景通路与 DWM Mica/Acrylic 模糊联动
 //! Visual effects module: configures Slint window background transparency
 //! in coordination with DWM Mica/Acrylic materials.
 
@@ -45,36 +45,57 @@ pub fn apply_mica_effect<T: ComponentHandle + 'static>(
     }
 }
 
-/// 整窗不透明度（40..100%）：Win32 分层窗口 LWA_ALPHA，Win10/Win11 均稳定。
-/// 100% 时摘掉 WS_EX_LAYERED，回到普通窗口（零合成开销、避免分层窗口的 DWM 怪癖）。
-/// Window-wide opacity via layered window alpha; removes WS_EX_LAYERED at 100%.
+/// 设置背景 UI 的不透明度环境（0~100，仅控制亚克力透出，不改变文字/图标清晰度）：
+/// - 移除旧版遗留的 `WS_EX_LAYERED` 整窗分层属性（整窗 LWA_ALPHA 会把文字一起变淡）；
+/// - 与 winit 一致启用 `DwmEnableBlurBehindWindow` + `DWMWA_SYSTEMBACKDROP_TYPE = Acrylic(3)`，
+///   不调用 `DwmExtendFrameIntoClientArea`（负边距框延伸在 Win11 下会覆盖 Acrylic backdrop）。
 pub fn set_window_opacity(hwnd: isize, percent: u32) {
+    let _ = (hwnd, percent);
     #[cfg(target_os = "windows")]
     unsafe {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_BLURREGION, DWM_BB_ENABLE,
+            DWM_BLURBEHIND, DWMWA_SYSTEMBACKDROP_TYPE,
+        };
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE,
-            LWA_ALPHA, WS_EX_LAYERED,
+            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
         };
         if hwnd == 0 {
             return;
         }
         let h = hwnd as windows_sys::Win32::Foundation::HWND;
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let layered = (ex as u32) & WS_EX_LAYERED != 0;
-        if percent >= 100 {
-            if layered {
-                SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-            }
-            return;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_LAYERED != 0 {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as isize);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
         }
-        if !layered {
-            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+        let region = CreateRectRgn(0, 0, -1, -1);
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: 1,
+            hRgnBlur: region,
+            fTransitionOnMaximized: 0,
+        };
+        let _ = DwmEnableBlurBehindWindow(h, &bb);
+        if !region.is_null() {
+            let _ = DeleteObject(region);
         }
-        let alpha = (percent.clamp(40, 100) * 255 / 100) as u8;
-        SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd, percent);
+        let backdrop_type: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &backdrop_type as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 }
