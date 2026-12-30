@@ -80,68 +80,6 @@ component GlassSurface inherits Rectangle {
     @children
 }
 
-// 帧率按钮：50px 高连续曲率圆角块（v5 规格，非药丸）。
-// 未选中 = 液态玻璃（折射 tile），选中 = 奶白实色 + 蓝字。
-// 热区是固定尺寸底层矩形，缩放只作用视觉层，避免 hover 抖动。
-component GlassChip inherits Rectangle {
-    in property <string> label;
-    in property <bool> selected;
-    in property <image> tile;
-    in property <image> tile-hover;
-    in property <image> tile-selected;
-    in property <image> tile-selected-hover;
-    callback clicked();
-    height: 50px;
-
-    visual := Rectangle {
-        width: parent.width;
-        height: parent.height;
-        transform-scale-x: ta.pressed ? 1.06 : (ta.has-hover && !root.selected ? 1.025 : 1.0);
-        transform-scale-y: ta.pressed ? 0.91 : (ta.has-hover && !root.selected ? 1.025 : 1.0);
-        animate transform-scale-x { duration: ta.pressed ? 110ms : 420ms; easing: cubic-bezier(0.28, 1.68, 0.52, 1); }
-        animate transform-scale-y { duration: ta.pressed ? 110ms : 420ms; easing: cubic-bezier(0.28, 1.68, 0.52, 1); }
-
-        Image {
-            x: -14px; y: -14px;
-            width: parent.width + 28px; height: parent.height + 28px;
-            source: root.tile; image-fit: fill;
-            opacity: root.selected || ta.has-hover ? 0 : 1;
-            animate opacity { duration: 160ms; easing: ease-out; }
-        }
-        Image {
-            x: -14px; y: -14px;
-            width: parent.width + 28px; height: parent.height + 28px;
-            source: root.tile-hover; image-fit: fill;
-            opacity: !root.selected && ta.has-hover ? 1 : 0;
-            animate opacity { duration: 160ms; easing: ease-out; }
-        }
-        Image {
-            x: -14px; y: -14px;
-            width: parent.width + 28px; height: parent.height + 28px;
-            source: ta.has-hover ? root.tile-selected-hover : root.tile-selected;
-            image-fit: fill;
-            opacity: root.selected ? 1 : 0;
-            // 玻璃 → 实色 220ms 交叉渐变，与弹起同步
-            animate opacity { duration: 220ms; easing: ease-out; }
-        }
-        Text {
-            width: 100%; height: 100%;
-            text: root.label;
-            font-family: "MiSans";
-            font-weight: 600;
-            font-size: 15px;
-            color: root.selected ? Theme.selected-text : Theme.glass-text;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            animate color { duration: 220ms; }
-        }
-    }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
 // 圆角拨动开关：用于设置面板中的布尔选项
 component ToggleSwitch inherits Rectangle {
     in-out property <bool> checked;
@@ -275,18 +213,15 @@ export component AppWindow inherits Window {
 
     // ── 液态玻璃 tile（Rust 折射渲染器每帧写入）──
     in property <image> card-tile;
-    in property <image> chip-tile-0;
-    in property <image> chip-tile-1;
-    in property <image> chip-tile-2;
-    in property <image> chip-tile-3;
-    in property <image> chip-tile-4;
-    in property <image> chip-hover-0;
-    in property <image> chip-hover-1;
-    in property <image> chip-hover-2;
-    in property <image> chip-hover-3;
-    in property <image> chip-hover-4;
-    in property <image> chip-selected;
-    in property <image> chip-selected-hover;
+    // 浮动导航选中玻璃滑块（整张画布固定，内部玻璃位置与形变由 Rust Spring 实时渲染）
+    in property <image> dock-thumb-tile;
+    // 3 条斜向流光色带当前中心（逻辑像素，与 glass.rs 公式同步）
+    in property <float> b1x: 180;
+    in property <float> b1y: 165;
+    in property <float> b2x: 465;
+    in property <float> b2y: 285;
+    in property <float> b3x: 745;
+    in property <float> b3y: 165;
     in property <image> input-tile;
     in property <image> apply-tile;
     in property <image> apply-hover-tile;
@@ -346,6 +281,7 @@ export component AppWindow inherits Window {
     callback card-hover-move(float, float);
     callback card-hover-changed(bool);
     callback card-press-changed(bool);
+    callback dock-press-changed(bool);
     // 背景不透明度调节（实时生效并自动保存）
     callback opacity-changed(int);
 
@@ -413,6 +349,39 @@ export component AppWindow inherits Window {
                 fade: root.g4t.with-alpha(0);
                 opacity: root.g4a;
             }
+
+            // 3 条斜向流光色带（-24° 旋转矩形 + 水平 18%/82% 渐变，与 glass::sample_band 严格同一公式）
+            // 色带位置由 Rust 缓慢漂移驱动，透镜卡片与浮动滑块能把穿过的斜色带弯折出清晰折角
+            Rectangle {
+                width: 170px; height: 1800px;
+                x: root.b1x * 1px - self.width / 2;
+                y: root.b1y * 1px - self.height / 2;
+                transform-origin: { x: self.width / 2, y: self.height / 2 };
+                transform-rotation: -24deg;
+                background: Theme.dark
+                    ? @linear-gradient(90deg, rgba(236,108,168,0) 0%, rgba(236,108,168,0.30) 18%, rgba(236,108,168,0.30) 82%, rgba(236,108,168,0) 100%)
+                    : @linear-gradient(90deg, rgba(255,152,200,0) 0%, rgba(255,152,200,0.52) 18%, rgba(255,152,200,0.52) 82%, rgba(255,152,200,0) 100%);
+            }
+            Rectangle {
+                width: 190px; height: 1800px;
+                x: root.b2x * 1px - self.width / 2;
+                y: root.b2y * 1px - self.height / 2;
+                transform-origin: { x: self.width / 2, y: self.height / 2 };
+                transform-rotation: -24deg;
+                background: Theme.dark
+                    ? @linear-gradient(90deg, rgba(76,146,250,0) 0%, rgba(76,146,250,0.32) 18%, rgba(76,146,250,0.32) 82%, rgba(76,146,250,0) 100%)
+                    : @linear-gradient(90deg, rgba(108,182,255,0) 0%, rgba(108,182,255,0.54) 18%, rgba(108,182,255,0.54) 82%, rgba(108,182,255,0) 100%);
+            }
+            Rectangle {
+                width: 130px; height: 1800px;
+                x: root.b3x * 1px - self.width / 2;
+                y: root.b3y * 1px - self.height / 2;
+                transform-origin: { x: self.width / 2, y: self.height / 2 };
+                transform-rotation: -24deg;
+                background: Theme.dark
+                    ? @linear-gradient(90deg, rgba(146,100,236,0) 0%, rgba(146,100,236,0.26) 18%, rgba(146,100,236,0.26) 82%, rgba(146,100,236,0) 100%)
+                    : @linear-gradient(90deg, rgba(196,152,255,0) 0%, rgba(196,152,255,0.46) 18%, rgba(196,152,255,0.46) 82%, rgba(196,152,255,0) 100%);
+            }
         }
 
         // ── 标题栏 ──
@@ -430,7 +399,7 @@ export component AppWindow inherits Window {
         GlassSurface {
             x: 20px; y: 44px;
             width: 330px; height: 496px;
-            margin: 24px;
+            margin: 28px;
             tile: root.card-tile;
 
             // hover 追踪：柔光斑弹簧跟随 + 近鼠标侧亮边/折射增强
@@ -581,27 +550,118 @@ export component AppWindow inherits Window {
             vertical-alignment: bottom;
         }
 
-        // 帧率按钮：50px 高连续曲率圆角玻璃块（y98）
-        GlassChip { x: 370px; y: 98px; width: 94px; label: "60";  selected: target == 60;
-            tile: root.chip-tile-0; tile-hover: root.chip-hover-0;
-            tile-selected: root.chip-selected; tile-selected-hover: root.chip-selected-hover;
-            clicked => { root.preset(60); } }
-        GlassChip { x: 474px; y: 98px; width: 94px; label: "120"; selected: target == 120;
-            tile: root.chip-tile-1; tile-hover: root.chip-hover-1;
-            tile-selected: root.chip-selected; tile-selected-hover: root.chip-selected-hover;
-            clicked => { root.preset(120); } }
-        GlassChip { x: 578px; y: 98px; width: 94px; label: "144"; selected: target == 144;
-            tile: root.chip-tile-2; tile-hover: root.chip-hover-2;
-            tile-selected: root.chip-selected; tile-selected-hover: root.chip-selected-hover;
-            clicked => { root.preset(144); } }
-        GlassChip { x: 682px; y: 98px; width: 94px; label: "165"; selected: target == 165;
-            tile: root.chip-tile-3; tile-hover: root.chip-hover-3;
-            tile-selected: root.chip-selected; tile-selected-hover: root.chip-selected-hover;
-            clicked => { root.preset(165); } }
-        GlassChip { x: 786px; y: 98px; width: 94px; label: "240"; selected: target == 240;
-            tile: root.chip-tile-4; tile-hover: root.chip-hover-4;
-            tile-selected: root.chip-selected; tile-selected-hover: root.chip-selected-hover;
-            clicked => { root.preset(240); } }
+        // 帧率浮动导航（参考 Lens dock）：27px 圆角淡色外框槽 + 独立液态玻璃选中滑块（Spring 弹性滑动）
+        Rectangle {
+            x: 370px; y: 90px; width: 510px; height: 66px;
+            border-radius: 27px;
+            background: Theme.dark ? rgba(120, 138, 168, 0.12) : rgba(82, 105, 125, 0.10);
+        }
+        // 滑块玻璃画布固定 (558×114)，玻璃块在画布内由 Rust 弹簧位置实时折射背景
+        Image {
+            x: 346px; y: 66px; width: 558px; height: 114px;
+            source: root.dock-thumb-tile;
+            image-fit: fill;
+        }
+        Rectangle {
+            x: 374.0px; y: 94px; width: 100.4px; height: 58px;
+            Text {
+                width: 100%; height: 100%;
+                text: "60";
+                font-family: "MiSans";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text;
+                opacity: target == 60 ? 1.0 : 0.68;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate opacity { duration: 200ms; easing: ease-out; }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.preset(60); }
+                changed pressed => { root.dock-press-changed(self.pressed); }
+            }
+        }
+        Rectangle {
+            x: 474.4px; y: 94px; width: 100.4px; height: 58px;
+            Text {
+                width: 100%; height: 100%;
+                text: "120";
+                font-family: "MiSans";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text;
+                opacity: target == 120 ? 1.0 : 0.68;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate opacity { duration: 200ms; easing: ease-out; }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.preset(120); }
+                changed pressed => { root.dock-press-changed(self.pressed); }
+            }
+        }
+        Rectangle {
+            x: 574.8px; y: 94px; width: 100.4px; height: 58px;
+            Text {
+                width: 100%; height: 100%;
+                text: "144";
+                font-family: "MiSans";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text;
+                opacity: target == 144 ? 1.0 : 0.68;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate opacity { duration: 200ms; easing: ease-out; }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.preset(144); }
+                changed pressed => { root.dock-press-changed(self.pressed); }
+            }
+        }
+        Rectangle {
+            x: 675.2px; y: 94px; width: 100.4px; height: 58px;
+            Text {
+                width: 100%; height: 100%;
+                text: "165";
+                font-family: "MiSans";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text;
+                opacity: target == 165 ? 1.0 : 0.68;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate opacity { duration: 200ms; easing: ease-out; }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.preset(165); }
+                changed pressed => { root.dock-press-changed(self.pressed); }
+            }
+        }
+        Rectangle {
+            x: 775.6px; y: 94px; width: 100.4px; height: 58px;
+            Text {
+                width: 100%; height: 100%;
+                text: "240";
+                font-family: "MiSans";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text;
+                opacity: target == 240 ? 1.0 : 0.68;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate opacity { duration: 200ms; easing: ease-out; }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.preset(240); }
+                changed pressed => { root.dock-press-changed(self.pressed); }
+            }
+        }
 
         Slider {
             x: 370px; y: 166px;
@@ -910,7 +970,7 @@ export component AppWindow inherits Window {
         if root.settings-open: Rectangle {
             width: 100%;
             height: 100%;
-            background: Theme.dark ? rgba(6, 10, 20, 0.46) : rgba(20, 28, 44, 0.30);
+            background: Theme.dark ? rgba(6, 10, 20, 0.22) : rgba(20, 28, 44, 0.10);
 
             // 点击遮罩关闭
             TouchArea {
@@ -924,9 +984,9 @@ export component AppWindow inherits Window {
                 height: 528px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                margin: 22px;
+                margin: 28px;
                 tile: root.modal-glass-tile;
-                border-radius: 28px;
+                border-radius: 34px;
 
                 // 吞掉卡片内点击，防止穿透关闭
                 TouchArea {}

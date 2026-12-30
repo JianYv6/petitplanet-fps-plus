@@ -38,6 +38,13 @@ pub const LAUNCH: Rect = Rect { x: 370.0, y: 458.0, w: 176.0, h: 48.0 };
 pub const MAIN: Rect = Rect { x: 558.0, y: 458.0, w: 322.0, h: 48.0 };
 pub const SETTINGS: Rect = Rect { x: 452.0, y: 520.0, w: 44.0, h: 20.0 };
 pub const MODAL: Rect = Rect { x: 180.0, y: 16.0, w: 540.0, h: 528.0 };
+/// 浮动导航（参考 Lens dock）：外框槽与选中玻璃滑块几何（逻辑像素）
+pub const DOCK: Rect = Rect { x: 370.0, y: 90.0, w: 510.0, h: 66.0 };
+pub const DOCK_THUMB_W: f32 = 100.4;
+pub const DOCK_THUMB_H: f32 = 58.0;
+pub const DOCK_THUMB_MARGIN: f32 = 24.0;
+pub const CARD_LENS_MARGIN: f32 = 28.0;
+pub const MODAL_LENS_MARGIN: f32 = 28.0;
 
 /// 控件矩形（设计像素，绝对坐标）
 #[derive(Clone, Copy, Debug)]
@@ -73,11 +80,13 @@ pub struct Background {
     pub glows: [GlowParam; 4],
     /// 背景 UI（底色渐变 + 流光 + 薄纱）的不透明度（0..1），文字/玻璃内容不受其影响
     pub bg_alpha: f32,
+    /// 3 条斜向流光色带的当前中心位置（逻辑坐标），角度固定 -24°
+    pub bands: [(f32, f32); 3],
 }
 
 impl Background {
     pub fn new(dark: bool) -> Self {
-        Self { dark, glows: [GlowParam::default(); 4], bg_alpha: 1.0 }
+        Self { dark, glows: [GlowParam::default(); 4], bg_alpha: 1.0, bands: [(288.0, 200.0), (560.0, 290.0), (740.0, 155.0)] }
     }
 
     /// 复刻窗口背景色（设计坐标，返回 0..255 RGB，不含 bg_alpha）。
@@ -139,7 +148,7 @@ impl Background {
             ])
         };
         // bg_alpha 低时透出的桌面亚克力模糊底色近似（冷调灰）
-        let desk = if self.dark { (22.0, 28.0, 40.0) } else { (132.0, 138.0, 148.0) };
+        let desk = if self.dark { (38.0, 46.0, 64.0) } else { (212.0, 220.0, 234.0) };
         let mut c = over(desk, grad, ba * ba);
         const BASE_SIZE: [f32; 4] = [1040.0, 1000.0, 820.0, 1060.0];
         for (i, g) in self.glows.iter().enumerate() {
@@ -152,6 +161,10 @@ impl Background {
             if a > 0.001 {
                 c = over(c, g.rgb, a);
             }
+        }
+        // 斜向流光色带（与 Slint 旋转矩形 90deg 渐变层严格同一公式：不随 bg_alpha 变淡）
+        for (i, &(bx, by)) in self.bands.iter().enumerate() {
+            c = sample_band(self.dark, i, x, y, bx, by, c);
         }
         if self.dark {
             over(c, (20.0, 24.0, 32.0), 0.30 * ba * ba)
@@ -240,8 +253,8 @@ impl Spec {
 
 // ── 背景场：全窗口 2px 网格 + 可分离模糊，供所有 tile 共享采样 ──
 
-const FIELD_STEP: f32 = 4.0;
-const FIELD_PAD: f32 = 48.0;
+const FIELD_STEP: f32 = 2.0;
+const FIELD_PAD: f32 = 64.0;
 
 struct BgField {
     x0: f32,
@@ -258,17 +271,14 @@ impl BgField {
         let y0 = -FIELD_PAD;
         let cols = ((DESIGN_W + 2.0 * FIELD_PAD) / FIELD_STEP).ceil() as usize + 1;
         let rows = ((DESIGN_H + 2.0 * FIELD_PAD) / FIELD_STEP).ceil() as usize + 1;
-        let mut sharp = Vec::with_capacity(cols * rows);
+        // 直接存清晰背景原色（底色随 bg_alpha² 衰减、流光保留），模糊交给原版九点核现算
+        let mut mixed = Vec::with_capacity(cols * rows);
         for j in 0..rows {
             let y = y0 + j as f32 * FIELD_STEP;
             for i in 0..cols {
-                sharp.push(bg.color(x0 + i as f32 * FIELD_STEP, y));
+                mixed.push(bg.color_scene(x0 + i as f32 * FIELD_STEP, y));
             }
         }
-        let blur = box_blur_grid(&sharp, cols, rows, 1);
-        let mixed: Vec<(f32, f32, f32)> = sharp.iter().zip(blur.iter()).map(|(a, b)| {
-            ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, (a.2 + b.2) * 0.5)
-        }).collect();
         Self { x0, y0, cols, rows, mixed }
     }
 
@@ -305,6 +315,7 @@ impl BgField {
 }
 
 /// 可分离盒式模糊（滑动窗口 O(1) 每格），两轮逼近柔和毛玻璃模糊。
+#[allow(dead_code)]
 fn box_blur_grid(src: &[(f32, f32, f32)], cols: usize, rows: usize, radius: usize) -> Vec<(f32, f32, f32)> {
     let w = radius * 2 + 1;
     let wf = w as f32;
@@ -555,6 +566,20 @@ impl SceneField {
     /// 不再手绘任何模拟按钮/边框，确保弯折图案与真实界面位置、圆角完全对应。
     pub fn build_modal(bg: &Background) -> Self {
         Self { dark: bg.dark, bg_alpha: bg.bg_alpha, field: BgField::build(bg), modal_bg: Some(ModalBgField::build(bg)) }
+    }
+}
+
+/// 主界面玻璃透镜采样（全局逻辑坐标，清晰背景场）
+pub fn sample_scene_bg(ctx: &SceneField, x: f32, y: f32) -> (f32, f32, f32) {
+    ctx.field.sample_mixed(x, y)
+}
+
+/// 设置弹窗玻璃透镜采样（优先真实主界面快照原图）
+pub fn sample_modal_bg(ctx: &SceneField, x: f32, y: f32) -> (f32, f32, f32) {
+    if let Some(ref mbg) = ctx.modal_bg {
+        mbg.sample_sharp(x, y)
+    } else {
+        ctx.field.sample_mixed(x, y)
     }
 }
 
@@ -1092,4 +1117,45 @@ pub fn render_chips_and_controls(ctx: &SceneField) -> (Vec<Image>, Image, Image,
         tile_image(ctx, &spec_launch(), h0),
         tile_image(ctx, &spec_settings(), h0),
     )
+}
+
+/// 斜向色带几何参数（角度 -24°，宽 170/190/130 逻辑像素，与 Slint 端 Rectangle 完全一致）
+pub const BAND_ANGLE_DEG: f32 = -24.0;
+pub const BAND_WIDTHS: [f32; 3] = [170.0, 190.0, 130.0];
+
+#[inline]
+fn band_alpha_t(t: f32) -> f32 {
+    // 0..0.3 线性升到 1，0.3..0.7 平台，0.7..1.0 线性降到 0（对应渐变 stops 0/30%/70%/100%）
+    if t <= 0.0 || t >= 1.0 { 0.0 }
+    else if t < 0.18 { t / 0.18 }
+    else if t > 0.82 { (1.0 - t) / 0.18 }
+    else { 1.0 }
+}
+
+#[inline]
+fn band_params(dark: bool, i: usize) -> ((f32, f32, f32), f32) {
+    match (dark, i) {
+        (false, 0) => ((255.0, 152.0, 200.0), 0.52),
+        (false, 1) => ((108.0, 182.0, 255.0), 0.54),
+        (false, _) => ((196.0, 152.0, 255.0), 0.46),
+        (true, 0) => ((236.0, 108.0, 168.0), 0.30),
+        (true, 1) => ((76.0, 146.0, 250.0), 0.32),
+        (true, _) => ((146.0, 100.0, 236.0), 0.26),
+    }
+}
+
+/// 给定 Slint 旋转矩形（中心 bx,by、宽 w、角度 BAND_ANGLE_DEG）下某点的颜色叠加
+pub fn sample_band(dark: bool, i: usize, x: f32, y: f32, bx: f32, by: f32, dst: (f32, f32, f32)) -> (f32, f32, f32) {
+    let a = BAND_ANGLE_DEG.to_radians();
+    let (sin_a, cos_a) = a.sin_cos();
+    let dx = x - bx;
+    let dy = y - by;
+    // 顺时针旋转 a 的逆变换：局部 lx = dx*cos a + dy*sin a
+    let lx = dx * cos_a + dy * sin_a;
+    let w = BAND_WIDTHS[i];
+    let t = (lx + w * 0.5) / w;
+    let k = band_alpha_t(t);
+    if k <= 0.001 { return dst; }
+    let (rgb, amax) = band_params(dark, i);
+    over(dst, rgb, amax * k)
 }

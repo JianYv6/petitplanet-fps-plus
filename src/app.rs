@@ -12,6 +12,7 @@ use crate::config::{self, Config};
 use crate::engine::process::LaunchOutcome;
 use crate::engine::{self, Command, Method, State, Status, FPS_MAX, FPS_MIN};
 use crate::glass::{self, Background, Hover};
+use crate::lens_glass;
 use crate::platform::{
     self, CornerPreference, TitlebarButtons, WindowAttributes, WindowFrame,
 };
@@ -29,6 +30,115 @@ const FRAME_MS: u64 = 33;
 /// 液态玻璃渲染状态：背景参数镜像 + 卡片 hover 弹簧 + 数字滚动/横震相位。
 /// 折射 tile 随 30fps 流光 tick 重算；滚动/横震由 16ms 小定时器驱动（约 60fps），
 /// 只在动效活跃时运行，结束即停。
+/// 原版 Jelly 弹簧（jelly-physics.js）：h ≤ 1/180s 子步半隐式欧拉积分
+#[derive(Clone, Copy, Debug)]
+struct LensSpring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+}
+impl LensSpring {
+    fn new(v: f32) -> Self { Self { value: v, velocity: 0.0, target: v } }
+    fn step(&mut self, dt: f32, stiffness: f32, damping: f32) {
+        let mut remaining = dt.clamp(0.0, 0.08);
+        while remaining > 1e-6 {
+            let h = remaining.min(1.0 / 180.0);
+            self.velocity += ((self.target - self.value) * stiffness - self.velocity * damping) * h;
+            self.value += self.velocity * h;
+            remaining -= h;
+        }
+        if self.velocity.abs() < 0.025 && (self.target - self.value).abs() < 0.005 {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+    }
+    fn snap(&mut self, v: f32) { self.value = v; self.target = v; self.velocity = 0.0; }
+    fn moving(&self) -> bool { self.velocity.abs() > 0.025 || (self.target - self.value).abs() > 0.005 }
+}
+
+/// 浮动导航玻璃滑块的弹簧运动学（移植 Lens jelly.js segment 模式参数：elasticity=0.70）
+struct DockMotion {
+    x: LensSpring,
+    stretch: LensSpring,
+    bend: LensSpring,
+    press: LensSpring,
+    press_target: f32,
+    flow_t: f32,
+    flow_active: bool,
+    last_target: i32,
+}
+
+impl DockMotion {
+    fn new() -> Self {
+        Self {
+            x: LensSpring::new(54.2),
+            stretch: LensSpring::new(0.0),
+            bend: LensSpring::new(0.0),
+            press: LensSpring::new(0.0),
+            press_target: 0.0,
+            flow_t: -1.0,
+            flow_active: false,
+            last_target: -1,
+        }
+    }
+
+    /// 最近预设槽位的滑块中心 x（相对 dock 外框左边缘，原版 offsetLeft 对齐）
+    fn slot_center(fps: i32) -> f32 {
+        const PRESETS: [i32; 5] = [60, 120, 144, 165, 240];
+        let mut best = 0usize;
+        for (i, &v) in PRESETS.iter().enumerate() {
+            if (fps - v).abs() < (fps - PRESETS[best]).abs() { best = i; }
+        }
+        4.0 + best as f32 * 100.4 + glass::DOCK_THUMB_W * 0.5
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let held = self.press_target > 0.5;
+        self.press.target = self.press_target;
+        self.x.step(dt, 260.0, if held { 22.0 } else { 17.0 });
+        self.press.step(dt, 310.0, 18.0);
+        let speed = self.x.velocity.abs();
+        self.stretch.target = (speed / 2400.0).min(0.25) * 0.70;
+        self.stretch.step(dt, 230.0, 15.0);
+        self.bend.target = ((self.x.target - self.x.value) * 0.12).clamp(-11.0, 11.0) * 0.70;
+        self.bend.step(dt, 190.0, 14.0);
+        if self.flow_active {
+            self.flow_t += dt / 1.1; // tokens.optics.flowDuration = 1100ms
+            if self.flow_t >= 1.0 {
+                self.flow_t = -1.0;
+                self.flow_active = false;
+            }
+        }
+        self.x.moving() || self.press.moving() || self.stretch.moving() || self.bend.moving() || self.flow_active
+    }
+
+    fn render_tile(&self, ctx: &glass::SceneField, dark: bool) -> slint::Image {
+        // jellyMatrix(stretch, angle=0, lift)：沿运动方向拉伸，垂直方向保面积压缩
+        let along = 1.0 + self.stretch.value.clamp(-0.20, 0.34);
+        let across = 1.0 / along;
+        let lift = 1.0 + self.press.value * 0.70 * 0.035;
+        let cur_w = glass::DOCK_THUMB_W * along * lift;
+        let cur_h = glass::DOCK_THUMB_H * across * lift;
+        let energy = self.stretch.value.abs() + self.bend.value.abs() * 0.015;
+        lens_glass::render_dock_thumb(
+            ctx,
+            dark,
+            (glass::DOCK.x, glass::DOCK.y),
+            (glass::DOCK.w, glass::DOCK.h),
+            (self.x.value, glass::DOCK.h * 0.5),
+            cur_w,
+            cur_h,
+            lens_glass::LensStyle::dock_thumb(23.0),
+            glass::DOCK_THUMB_MARGIN,
+            self.bend.value,
+            self.press.value.clamp(0.0, 1.16),
+            energy,
+            0.0,
+            if self.flow_active { self.flow_t } else { -1.0 },
+        )
+    }
+}
+
 struct GlassState {
     bg: Background,
     static_dark: Option<bool>,
@@ -45,6 +155,10 @@ struct GlassState {
     frame_idx: u64,
     last_bg_alpha: f32,
     prev_modal_open: bool,
+    dock: DockMotion,
+    dock_prev_moving: bool,
+    band_t: f32,
+    last_scene: Option<Rc<glass::SceneField>>,
     roll_t: f32,
     roll_active: bool,
     shake_t: f32,
@@ -70,6 +184,10 @@ impl GlassState {
             frame_idx: 0,
             last_bg_alpha: -1.0,
             prev_modal_open: false,
+            dock: DockMotion::new(),
+            dock_prev_moving: false,
+            band_t: 0.0,
+            last_scene: None,
             roll_t: 1.0,
             roll_active: false,
             shake_t: 1.0,
@@ -120,7 +238,7 @@ fn push_glow_props(ui: &AppWindow, out: &[(f32, f32, f32, f32); 4]) {
 
 /// 镜像背景参数 → 平滑 hover → CPU 折射渲染 → 推送 tile。
 /// 实色 tile（选中块/主按钮）不依赖背景位置，仅主题切换时重算。
-fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 4], dt: f32) {
+fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 4], dt: f32, fx: &Timer) {
     let dark = ui.global::<Theme>().get_dark();
     st.bg.dark = dark;
     let bg_alpha = ui.get_window_opacity().clamp(0, 100) as f32 / 100.0;
@@ -154,19 +272,39 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
     st.mx += (st.mx_target - st.mx) * k;
     st.my += (st.my_target - st.my) * k;
 
-    let ctx = glass::SceneField::build(&st.bg);
+    // 斜向流光色带缓慢漂移（Slint 绘制与玻璃折射共享 st.bg.bands 同一位置，像素级对齐）
+    st.band_t += dt;
+    let bt = st.band_t;
+    let bands = [
+        (180.0 + (bt * 0.42).sin() * 38.0, 165.0 + (bt * 0.33).cos() * 20.0),
+        (465.0 + (bt * 0.36 + 1.3).sin() * 46.0, 285.0 + (bt * 0.41 + 0.6).sin() * 24.0),
+        (745.0 + (bt * 0.30 + 2.2).sin() * 40.0, 165.0 + (bt * 0.38 + 1.9).cos() * 22.0),
+    ];
+    st.bg.bands = bands;
+    ui.set_b1x(bands[0].0); ui.set_b1y(bands[0].1);
+    ui.set_b2x(bands[1].0); ui.set_b2y(bands[1].1);
+    ui.set_b3x(bands[2].0); ui.set_b3y(bands[2].1);
+
+    // 浮动滑块目标槽位同步（点击预设 / 自定义滑块 / 外部改 target 均走这里驱动弹簧与流光扫边）
+    let target_now = ui.get_target();
+    if st.dock.last_target < 0 {
+        st.dock.last_target = target_now;
+        st.dock.x.snap(DockMotion::slot_center(target_now));
+    } else if st.dock.last_target != target_now {
+        st.dock.last_target = target_now;
+        st.dock.x.target = DockMotion::slot_center(target_now);
+        st.dock.flow_t = 0.0;
+        st.dock.flow_active = true;
+        fx.restart();
+    }
+
+    let ctx = Rc::new(glass::SceneField::build(&st.bg));
+    st.last_scene = Some(Rc::clone(&ctx));
 
     // 静态实色 tile 与 hover 预设 tile 只在主题切换时重算（原先每帧重算 5 张 chip_hover 纯属浪费）
     let dark_changed = st.static_dark != Some(dark);
     if dark_changed {
         let s = glass::render_static(&ctx);
-        ui.set_chip_selected(s.chip_selected);
-        ui.set_chip_selected_hover(s.chip_selected_hover);
-        ui.set_chip_hover_0(s.chip_hover[0].clone());
-        ui.set_chip_hover_1(s.chip_hover[1].clone());
-        ui.set_chip_hover_2(s.chip_hover[2].clone());
-        ui.set_chip_hover_3(s.chip_hover[3].clone());
-        ui.set_chip_hover_4(s.chip_hover[4].clone());
         ui.set_apply_hover_tile(s.apply_hover);
         ui.set_launch_hover_tile(s.launch_hover);
         ui.set_main_tile(s.main);
@@ -187,13 +325,15 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
         // 折射底图为真实主界面静态快照，弹窗玻璃只需在刚打开、调背景透明度或切主题时重算，避免空耗 CPU
         if bg_alpha_changed || dark_changed || modal_changed {
             let modal_ctx = glass::SceneField::build_modal(&st.bg);
-            ui.set_modal_glass_tile(glass::render_modal(&modal_ctx));
-            let (chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
-            ui.set_chip_tile_0(chips[0].clone());
-            ui.set_chip_tile_1(chips[1].clone());
-            ui.set_chip_tile_2(chips[2].clone());
-            ui.set_chip_tile_3(chips[3].clone());
-            ui.set_chip_tile_4(chips[4].clone());
+            ui.set_modal_glass_tile(lens_glass::render_modal_card(
+                &modal_ctx,
+                dark,
+                glass::MODAL,
+                lens_glass::LensStyle::panel(34.0),
+                glass::MODAL_LENS_MARGIN,
+            ));
+            let (_chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
+            ui.set_dock_thumb_tile(st.dock.render_tile(&ctx, dark));
             ui.set_input_tile(input);
             ui.set_apply_tile(apply);
             ui.set_launch_tile(launch);
@@ -206,17 +346,22 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
 
     // 大卡片每帧更新（鼠标局部光源/凸透镜/按压厚度实时跟随）
     let card_hover = Hover { amount: st.hover, mx: st.mx, my: st.my, press: st.press };
-    ui.set_card_tile(glass::render_card(&ctx, card_hover));
+    ui.set_card_tile(lens_glass::render_card(
+        &ctx,
+        dark,
+        glass::CARD,
+        lens_glass::LensStyle::panel(34.0),
+        glass::CARD_LENS_MARGIN,
+        card_hover,
+        st.hover,
+    ));
 
-    // 其余玻璃 tile 不跟局部鼠标，分频到 ~10fps 刷新（hover 反馈由 Slint 交叉淡入即时呈现）；
-    // 背景透明度或主题变化当帧立即刷新。
+    // 其余玻璃 tile 与静止滑块分频刷新（跟随斜色带流动更新折射底图）；背景透明度或主题变化当帧立即刷新。
     if st.frame_idx % 3 == 0 || bg_alpha_changed || dark_changed || modal_changed {
-        let (chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
-        ui.set_chip_tile_0(chips[0].clone());
-        ui.set_chip_tile_1(chips[1].clone());
-        ui.set_chip_tile_2(chips[2].clone());
-        ui.set_chip_tile_3(chips[3].clone());
-        ui.set_chip_tile_4(chips[4].clone());
+        let (_chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
+        if !st.dock_prev_moving {
+            ui.set_dock_thumb_tile(st.dock.render_tile(&ctx, dark));
+        }
         ui.set_input_tile(input);
         ui.set_apply_tile(apply);
         ui.set_launch_tile(launch);
@@ -353,7 +498,7 @@ pub fn run() {
             out0[i] = g.sample(0.0);
         }
         push_glow_props(&ui, &out0);
-        sync_glass(&ui, &mut glass_state.borrow_mut(), &out0, FRAME_MS as f32 / 1000.0);
+        sync_glass(&ui, &mut glass_state.borrow_mut(), &out0, FRAME_MS as f32 / 1000.0, &anim_fx);
     }
 
     let controls = ui.global::<WindowControls>();
@@ -903,6 +1048,7 @@ pub fn run() {
     {
         let weak = ui.as_weak();
         let gs = Rc::clone(&glass_state);
+        let fx = Rc::clone(&anim_fx);
         let mut last = Instant::now();
         let start = Instant::now();
         glow.start(TimerMode::Repeated, Duration::from_millis(FRAME_MS), move || {
@@ -921,7 +1067,7 @@ pub fn run() {
                 // 光团一路向右漂的同时自己也在变色，所以任一时刻画面都是左暖右冷。
                 push_glow_props(&u, &out);
                 // 折射 tile 与流光同帧更新，玻璃里的背景与窗外背景严格同步
-                sync_glass(&u, &mut gs.borrow_mut(), &out, dt);
+                sync_glass(&u, &mut gs.borrow_mut(), &out, dt, &fx);
             }
         });
     }
@@ -935,6 +1081,17 @@ pub fn run() {
             let Some(u) = weak.upgrade() else { return };
             let mut st = gs.borrow_mut();
             let mut busy = false;
+            let d_moving = st.dock.step(0.016);
+            if d_moving || st.dock_prev_moving {
+                if let Some(ref fctx) = st.last_scene {
+                    let dark_now = u.global::<Theme>().get_dark();
+                    u.set_dock_thumb_tile(st.dock.render_tile(fctx, dark_now));
+                }
+            }
+            st.dock_prev_moving = d_moving;
+            if d_moving {
+                busy = true;
+            }
             if st.roll_active {
                 st.roll_t = (st.roll_t + 0.016 / 0.20).min(1.0);
                 let p = 1.0 - (1.0 - st.roll_t).powi(3);
@@ -990,6 +1147,16 @@ pub fn run() {
         let gs = Rc::clone(&glass_state);
         ui.on_card_press_changed(move |pressed| {
             gs.borrow_mut().press_target = if pressed { 1.0 } else { 0.0 };
+        });
+    }
+
+    // ---- 浮动导航滑块按压：press 弹簧驱动厚度增加与轻微抬起 ----
+    {
+        let gs = Rc::clone(&glass_state);
+        let fx = Rc::clone(&anim_fx);
+        ui.on_dock_press_changed(move |pressed| {
+            gs.borrow_mut().dock.press_target = if pressed { 1.0 } else { 0.0 };
+            fx.restart();
         });
     }
 
