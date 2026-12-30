@@ -139,3 +139,107 @@ pub fn set_window_opacity(hwnd: isize, percent: u32) {
         }
     }
 }
+
+
+/// 抓取窗口客户区在屏幕上的真实渲染像素（DWM 合成后的最终画面，含真实按钮/文字/圆角）。
+/// 必须在弹窗等浮层尚未绘制到屏幕上时调用，返回 (宽, 高, RGBA8 非预乘像素)。
+#[cfg(target_os = "windows")]
+pub fn capture_client_rgba(hwnd: isize) -> Option<(usize, usize, Vec<u8>)> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsWindowVisible,
+    };
+
+    unsafe {
+        let h = hwnd as *mut core::ffi::c_void;
+        if h.is_null() || IsWindowVisible(h) == 0 {
+            return None;
+        }
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(h, &mut rc) == 0 {
+            return None;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        if ClientToScreen(h, &mut pt) == 0 {
+            return None;
+        }
+        let w = rc.right - rc.left;
+        let hh = rc.bottom - rc.top;
+        if w <= 0 || hh <= 0 {
+            return None;
+        }
+
+        let hdc_screen = GetDC(ptr::null_mut());
+        if hdc_screen.is_null() {
+            return None;
+        }
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hbm = CreateCompatibleBitmap(hdc_screen, w, hh);
+        if hdc_mem.is_null() || hbm.is_null() {
+            if !hbm.is_null() {
+                DeleteObject(hbm as *mut core::ffi::c_void);
+            }
+            if !hdc_mem.is_null() {
+                DeleteDC(hdc_mem);
+            }
+            ReleaseDC(ptr::null_mut(), hdc_screen);
+            return None;
+        }
+
+        let old_obj = SelectObject(hdc_mem, hbm as *mut core::ffi::c_void);
+        let blt_ok = BitBlt(hdc_mem, 0, 0, w, hh, hdc_screen, pt.x, pt.y, SRCCOPY);
+        SelectObject(hdc_mem, old_obj);
+
+        let mut rgba: Vec<u8> = Vec::new();
+        if blt_ok != 0 {
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -hh,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+            };
+            let mut bgra = vec![0u8; (w * hh * 4) as usize];
+            let got = GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                hh as u32,
+                bgra.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+            if got != 0 {
+                rgba.reserve((w * hh * 4) as usize);
+                for px in bgra.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+        }
+
+        DeleteObject(hbm as *mut core::ffi::c_void);
+        DeleteDC(hdc_mem);
+        ReleaseDC(ptr::null_mut(), hdc_screen);
+
+        if rgba.is_empty() {
+            None
+        } else {
+            Some((w as usize, hh as usize, rgba))
+        }
+    }
+}

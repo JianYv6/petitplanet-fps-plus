@@ -184,7 +184,8 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
 
     // 弹窗打开时背景卡片被遮罩盖住，跳过大卡片/chips 重绘省 CPU，集中算弹窗液态玻璃
     if settings_open {
-        if st.frame_idx % 3 == 0 || bg_alpha_changed || dark_changed || modal_changed {
+        // 折射底图为真实主界面静态快照，弹窗玻璃只需在刚打开、调背景透明度或切主题时重算，避免空耗 CPU
+        if bg_alpha_changed || dark_changed || modal_changed {
             let modal_ctx = glass::SceneField::build_modal(&st.bg);
             ui.set_modal_glass_tile(glass::render_modal(&modal_ctx));
             let (chips, input, apply, launch, settings) = glass::render_chips_and_controls(&ctx);
@@ -1067,7 +1068,33 @@ fn open_settings_panel(
         u.set_settings_tip(SharedString::from(""));
         u.set_settings_tip_error(false);
     }
+    // 在弹窗渲染到屏幕之前，抓取当前真实主界面作为弹窗透镜的折射底图。
+    // 若弹窗已处于打开状态（如保存校验报错重入），不重复抓屏以免抓进玻璃自己。
+    if !u.get_settings_open() {
+        glass::set_modal_snapshot(capture_settings_snapshot(u));
+    }
     u.set_settings_open(true);
+}
+
+/// 获取主窗口客户区在屏幕上的真实像素快照（用于液态玻璃折射采样真实按钮与文字）
+fn capture_settings_snapshot(ui: &AppWindow) -> Option<glass::ModalSnapshot> {
+    use i_slint_backend_winit::WinitWindowAccessor;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let hwnd = ui
+        .window()
+        .with_winit_window(|w| {
+            w.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(wh) => Some(wh.hwnd.get()),
+                _ => None,
+            })
+        })
+        .flatten()
+        .unwrap_or(0);
+    if hwnd == 0 {
+        return None;
+    }
+    platform::capture_client_rgba(hwnd as isize)
+        .map(|(w, h, rgba)| glass::ModalSnapshot { w, h, rgba })
 }
 
 fn trigger_launch_game(source: LaunchSource, ui: &AppWindow, ctx: &AppContext) {

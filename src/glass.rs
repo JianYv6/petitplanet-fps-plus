@@ -551,115 +551,100 @@ impl SceneField {
         Self { dark: bg.dark, bg_alpha: bg.bg_alpha, field: BgField::build(bg), modal_bg: None }
     }
 
-    /// 弹窗专用：构建含主界面几何轮廓与文字笔画的 1px 锐利场及磨砂模糊场，供透镜边缘真实弯折。
+    /// 弹窗专用：折射底图优先取打开弹窗前抓取的【真实主界面像素快照】，
+    /// 不再手绘任何模拟按钮/边框，确保弯折图案与真实界面位置、圆角完全对应。
     pub fn build_modal(bg: &Background) -> Self {
         Self { dark: bg.dark, bg_alpha: bg.bg_alpha, field: BgField::build(bg), modal_bg: Some(ModalBgField::build(bg)) }
     }
 }
 
-/// 弹窗下方的真实背景近似场（含卡片边缘、大数字笔画、按钮与轨道细线等锐利轮廓，供斜面弯折）。
+/// 弹窗打开前抓取的窗口客户区真实像素快照（RGBA8）
+pub struct ModalSnapshot {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+static MODAL_SNAPSHOT: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Arc<ModalSnapshot>>>,
+> = std::sync::OnceLock::new();
+
+fn modal_snapshot_store() -> &'static std::sync::Mutex<Option<std::sync::Arc<ModalSnapshot>>> {
+    MODAL_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 在打开设置弹窗【之前】调用，保存无弹窗遮挡的真实主界面截图。
+pub fn set_modal_snapshot(snap: Option<ModalSnapshot>) {
+    if let Ok(mut g) = modal_snapshot_store().lock() {
+        *g = snap.map(std::sync::Arc::new);
+    }
+}
+
+/// 弹窗折射场：直接对真实主界面截图做双线性采样。
+/// 仅在抓屏不可用的兜底场景使用纯背景渐变网格，绝不绘制虚假按钮或边框。
 struct ModalBgField {
     x0: f32,
     y0: f32,
     step: f32,
     cols: usize,
     rows: usize,
-    sharp: Vec<(f32, f32, f32)>,
-}
-
-fn round_box_a(px: f32, py: f32, r: Rect, rad: f32) -> f32 {
-    1.0 - smoothstep(-0.6, 0.6, sdf(px - (r.x + r.w * 0.5), py - (r.y + r.h * 0.5), r.w * 0.5, r.h * 0.5, rad))
+    fallback: Vec<(f32, f32, f32)>,
+    snap: Option<std::sync::Arc<ModalSnapshot>>,
 }
 
 impl ModalBgField {
     fn build(bg: &Background) -> Self {
+        let snap = modal_snapshot_store().lock().ok().and_then(|g| g.clone());
+        if let Some(ref s) = snap {
+            if s.w > 0 && s.h > 0 && s.rgba.len() == s.w * s.h * 4 {
+                return Self { x0: 0.0, y0: 0.0, step: 1.0, cols: 0, rows: 0, fallback: Vec::new(), snap: Some(s.clone()) };
+            }
+        }
         let x0 = -48.0_f32;
         let y0 = -48.0_f32;
         let step = 2.0_f32;
         let cols = ((DESIGN_W + 96.0) / step).round() as usize + 1;
         let rows = ((DESIGN_H + 96.0) / step).round() as usize + 1;
-        let mut sharp = Vec::with_capacity(cols * rows);
-        let dark = bg.dark;
-
-        // 主界面大数字位置近似（左卡片中心 185 附近）：两个数字圆环笔画，提供高对比可弯折暗线
-        let ring_pts = [(166.0f32, 276.0f32), (206.0f32, 276.0f32)];
-
+        let mut fallback = Vec::with_capacity(cols * rows);
         for j in 0..rows {
             let y = y0 + j as f32 * step;
             for i in 0..cols {
                 let x = x0 + i as f32 * step;
-                let mut c = bg.color_scene(x, y);
-
-                // 1) 左侧大玻璃卡片轮廓（顶边 y=44 恰好被弹窗顶部斜面扫到，弯折白边极明显）
-                let dc = sdf(x - 185.0, y - 292.0, 165.0, 248.0, 23.0);
-                if dc < 0.0 {
-                    let fill_a = if dark { 0.24 } else { 0.42 };
-                    c = over(c, if dark { (36.0, 42.0, 58.0) } else { (255.0, 255.0, 255.0) }, fill_a);
-                    if dc > -2.2 {
-                        c = over(c, (255.0, 255.0, 255.0), 0.55);
-                    }
-                }
-
-                // 2) 左卡片内的大数字深色笔画（圆环模拟 9 / 0 的字干）
-                for &(rx0, ry0) in &ring_pts {
-                    let ddx = (x - rx0) / 17.0;
-                    let ddy = (y - ry0) / 38.0;
-                    let rr = (ddx * ddx + ddy * ddy).sqrt();
-                    if rr > 0.42 && rr < 1.0 {
-                        let k = smoothstep(0.42, 0.50, rr) * (1.0 - smoothstep(0.90, 1.0, rr));
-                        c = over(c, if dark { (230.0, 235.0, 245.0) } else { (32.0, 36.0, 48.0) }, k * 0.86);
-                    }
-                }
-
-                // 3) 顶部帧率 chips（2 号位 120 为奶白选中块，其余半透明玻璃块 + 亮边）
-                for ci in 0..5 {
-                    let cr = chip_rect(ci);
-                    let a = round_box_a(x, y, cr, 16.0);
-                    if a > 0.0 {
-                        if ci == 1 {
-                            c = over(c, (253.0, 254.0, 255.0), a * 0.95);
-                        } else {
-                            c = over(c, (255.0, 255.0, 255.0), a * if dark { 0.22 } else { 0.55 });
-                            let edge_d = sdf(x - (cr.x + cr.w * 0.5), y - (cr.y + cr.h * 0.5), cr.w * 0.5, cr.h * 0.5, 16.0);
-                            if edge_d > -1.8 {
-                                c = over(c, (255.0, 255.0, 255.0), 0.65);
-                            }
-                        }
-                    }
-                }
-
-                // 4) 主滑块细轨道（x 475..865, y=175）：弯折细线是最直观的透镜证据
-                if (475.0..865.0).contains(&x) && (y - 175.0).abs() < 2.6 {
-                    let col = if x < 642.0 { (18.0, 112.0, 242.0) } else { (112.0, 120.0, 136.0) };
-                    c = over(c, col, 0.85);
-                }
-
-                // 5) 蓝色主按钮（右下）与设置小玻璃按钮（底部中间偏左，正对弹窗底部斜面）
-                let am = round_box_a(x, y, MAIN, 13.0);
-                if am > 0.0 {
-                    c = over(c, (26.0, 112.0, 244.0), am * 0.96);
-                }
-                let aset = round_box_a(x, y, SETTINGS, 9.0);
-                if aset > 0.0 {
-                    c = over(c, (255.0, 255.0, 255.0), aset * 0.72);
-                }
-                // 底部左侧元信息图标与文字色块（x 370..445, y 520..538）
-                if (370.0..444.0).contains(&x) && (524.0..535.0).contains(&y) {
-                    c = over(c, (90.0, 98.0, 112.0), 0.45);
-                }
-
-                sharp.push(c);
+                fallback.push(bg.color_scene(x, y));
             }
         }
-        // 磨砂模糊：两轮盒式模糊半径 7px（约等效高斯 sigma 5.5px），把主界面文字糊成柔和色晕
-        Self { x0, y0, step, cols, rows, sharp }
+        Self { x0, y0, step, cols, rows, fallback, snap: None }
     }
 
     #[inline]
     fn sample_sharp(&self, x: f32, y: f32) -> (f32, f32, f32) {
-        BgField::sample_arr(&self.sharp, self.x0, self.y0, self.step, self.cols, self.rows, x, y)
+        if let Some(ref s) = self.snap {
+            // 窗口逻辑坐标 (0..DESIGN_W, 0..DESIGN_H) -> 物理截图像素坐标
+            let px = (x / DESIGN_W * s.w as f32 - 0.5).clamp(0.0, (s.w - 1) as f32);
+            let py = (y / DESIGN_H * s.h as f32 - 0.5).clamp(0.0, (s.h - 1) as f32);
+            let x0 = px.floor() as usize;
+            let y0 = py.floor() as usize;
+            let x1 = (x0 + 1).min(s.w - 1);
+            let y1 = (y0 + 1).min(s.h - 1);
+            let fx = px - x0 as f32;
+            let fy = py - y0 as f32;
+            let rd = &s.rgba;
+            let i00 = (y0 * s.w + x0) * 4;
+            let i10 = (y0 * s.w + x1) * 4;
+            let i01 = (y1 * s.w + x0) * 4;
+            let i11 = (y1 * s.w + x1) * 4;
+            let mut out = (0.0, 0.0, 0.0);
+            for c in 0..3 {
+                let a = rd[i00 + c] as f32 * (1.0 - fx) + rd[i10 + c] as f32 * fx;
+                let b = rd[i01 + c] as f32 * (1.0 - fx) + rd[i11 + c] as f32 * fx;
+                let v = a * (1.0 - fy) + b * fy;
+                if c == 0 { out.0 = v; } else if c == 1 { out.1 = v; } else { out.2 = v; }
+            }
+            out
+        } else {
+            BgField::sample_arr(&self.fallback, self.x0, self.y0, self.step, self.cols, self.rows, x, y)
+        }
     }
-
 }
 
 fn render_ctx_tile(ctx: &SceneField, spec: &Spec, hover: Hover) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -877,8 +862,8 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                     let edge: f32 = geom.edge[idx];
 
                     let slope = edge.powf(1.65) * 0.94;
-                    let fpx = ((lx - r.w * 0.5) / (r.w * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.045 * (1.0 - edge);
-                    let fpy = ((ly - r.h * 0.5) / (r.h * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.045 * (1.0 - edge);
+                    let fpx = ((lx - r.w * 0.5) / (r.w * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.012 * (1.0 - edge);
+                    let fpy = ((ly - r.h * 0.5) / (r.h * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.012 * (1.0 - edge);
                     let nxy_x = n2x * slope + fpx;
                     let nxy_y = n2y * slope + fpy;
                     let nl2 = (nxy_x * nxy_x + nxy_y * nxy_y).min(0.99);
@@ -893,8 +878,8 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                     let rzz = -eta + coef * nzz;
                     let refr_k = spec.refraction;
                     let thick = 18.0 + refr_k * 57.0;
-                    let mut offx = rxx / (-rzz).max(0.05) * thick * refr_k - (lx - r.w * 0.5) * 0.016 * refr_k;
-                    let mut offy = ryy / (-rzz).max(0.05) * thick * refr_k - (ly - r.h * 0.5) * 0.016 * refr_k;
+                    let mut offx = rxx / (-rzz).max(0.05) * thick * refr_k;
+                    let mut offy = ryy / (-rzz).max(0.05) * thick * refr_k;
                     // 按斜面斜率自然限制最大偏移在 56px，避免极端角落跳变
                     let off_len = (offx * offx + offy * offy).sqrt();
                     if off_len > 56.0 {
@@ -1039,7 +1024,7 @@ pub fn spec_apply() -> Spec { Spec::glass(APPLY, 11.0, 11.0, 0.22, 1.8, 14.0, fa
 pub fn spec_launch() -> Spec { Spec::glass(LAUNCH, 13.0, 12.0, 0.22, 1.8, 14.0, false) }
 pub fn spec_settings() -> Spec { Spec::glass(SETTINGS, 9.0, 7.0, 0.18, 1.2, 10.0, false) }
 /// 设置弹窗玻璃：方案 2 宽斜面强透镜款（46px 宽斜面、高折射位移弯折背景轮廓）
-pub fn spec_modal() -> Spec { Spec { kind: Kind::ModalGlass, ..Spec::glass(MODAL, 28.0, 46.0, 1.15, 1.05, 22.0, false) } }
+pub fn spec_modal() -> Spec { Spec { kind: Kind::ModalGlass, ..Spec::glass(MODAL, 28.0, 46.0, 1.15, 0.85, 22.0, false) } }
 
 pub fn spec_chip_selected() -> Spec {
     Spec { kind: Kind::Solid, ..spec_chip(0) }
