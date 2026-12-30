@@ -127,7 +127,8 @@ component GlassChip inherits Rectangle {
         Text {
             width: 100%; height: 100%;
             text: root.label;
-            font-family: "MiSans Demibold";
+            font-family: "MiSans";
+            font-weight: 600;
             font-size: 15px;
             color: root.selected ? Theme.selected-text : Theme.glass-text;
             horizontal-alignment: center;
@@ -228,7 +229,8 @@ export component AppWindow inherits Window {
     // 这里刻意不设 icon：Slint 一旦给了图标就会调 WM_SETICON，把一张位图塞给任务栏，
     // Windows 只能按一个尺寸缩放，任务栏上就糊成一条小鱼。
     // 留空则任务栏/Alt-Tab 直接读 exe 内嵌的 icon.ico，由系统挑当前 DPI 对应的帧（16/20/24/32/40…）。
-    default-font-family: "MiSans Medium";
+    default-font-family: "MiSans";
+    default-font-weight: 500;
     default-font-size: 13px;
     no-frame: true;
 
@@ -442,7 +444,8 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: state == 0 ? "等待游戏启动" : state == 1 ? "已连接 · 待启动" : state == 2 ? "解锁中" : "护栏暂停";
-                        font-family: "MiSans Demibold";
+                        font-family: "MiSans";
+                        font-weight: 600;
                         font-size: 15px;
                         color: Theme.text;
                         vertical-alignment: center;
@@ -460,7 +463,8 @@ export component AppWindow inherits Window {
 
                 Text {
                     text: mem-value > 0 ? "\{mem-value}" : "—";
-                    font-family: "MiSans Demibold";
+                    font-family: "MiSans";
+                    font-weight: 600;
                     font-size: 72px;
                     color: state == 2 ? Theme.accent : Theme.text;
                     horizontal-alignment: center;
@@ -509,7 +513,8 @@ export component AppWindow inherits Window {
         Text {
             x: 370px; y: 44px; height: 40px;
             text: "目标帧率";
-            font-family: "MiSans Demibold";
+            font-family: "MiSans";
+            font-weight: 600;
             font-size: 16px;
             color: Theme.text;
             vertical-alignment: center;
@@ -523,7 +528,8 @@ export component AppWindow inherits Window {
                 width: 100%; height: 40px;
                 y: -root.roll-p * 36px;
                 text: root.roll-old;
-                font-family: "MiSans Demibold";
+                font-family: "MiSans";
+                font-weight: 600;
                 font-size: 30px;
                 color: Theme.accent;
                 horizontal-alignment: right;
@@ -535,7 +541,8 @@ export component AppWindow inherits Window {
                 width: 100%; height: 40px;
                 y: (1 - root.roll-p) * 36px;
                 text: "\{target}";
-                font-family: "MiSans Demibold";
+                font-family: "MiSans";
+                font-weight: 600;
                 font-size: 30px;
                 color: Theme.accent;
                 horizontal-alignment: right;
@@ -720,7 +727,8 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: root.launching ? "正在启动..." : (root.state != 0 ? "游戏已启动" : "启动游戏");
-                        font-family: "MiSans Demibold";
+                        font-family: "MiSans";
+                        font-weight: 600;
                         font-size: 15px;
                         color: (root.state == 0 && !root.launching && launch-ta.has-hover) ? white : Theme.text;
                         vertical-alignment: center;
@@ -807,7 +815,8 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: running ? "停止解锁" : "开始解锁";
-                        font-family: "MiSans Demibold";
+                        font-family: "MiSans";
+                        font-weight: 600;
                         font-size: 15px;
                         color: white;
                         vertical-alignment: center;
@@ -910,7 +919,8 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         Text {
                             text: "无感启动设置";
-                            font-family: "MiSans Demibold";
+                            font-family: "MiSans";
+                            font-weight: 600;
                             font-size: 17px;
                             color: Theme.text;
                             vertical-alignment: center;
@@ -945,7 +955,8 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             Text {
                                 text: "自动启动游戏并解锁帧率";
-                                font-family: "MiSans Demibold";
+                                font-family: "MiSans";
+                                font-weight: 600;
                                 font-size: 13px;
                                 color: Theme.text;
                             }
@@ -973,7 +984,8 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             Text {
                                 text: "自动启动后最小化到托盘";
-                                font-family: "MiSans Demibold";
+                                font-family: "MiSans";
+                                font-weight: 600;
                                 font-size: 13px;
                                 color: Theme.text;
                             }
@@ -1001,7 +1013,8 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             Text {
                                 text: "启动游戏后最小化到托盘";
-                                font-family: "MiSans Demibold";
+                                font-family: "MiSans";
+                                font-weight: 600;
                                 font-size: 13px;
                                 color: Theme.text;
                             }
@@ -1029,7 +1042,8 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             Text {
                                 text: "关闭游戏后自动退出";
-                                font-family: "MiSans Demibold";
+                                font-family: "MiSans";
+                                font-weight: 600;
                                 font-size: 13px;
                                 color: Theme.text;
                             }
@@ -1057,7 +1071,8 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             Text {
                                 text: "窗口透明度";
-                                font-family: "MiSans Demibold";
+                                font-family: "MiSans";
+                                font-weight: 600;
                                 font-size: 13px;
                                 color: Theme.text;
                             }
@@ -1091,7 +1106,8 @@ export component AppWindow inherits Window {
                         spacing: 6px;
                         Text {
                             text: "游戏路径";
-                            font-family: "MiSans Demibold";
+                            font-family: "MiSans";
+                            font-weight: 600;
                             font-size: 13px;
                             color: Theme.text;
                         }
@@ -1228,7 +1244,8 @@ export component AppWindow inherits Window {
                             background: save-ta.has-hover ? #2A77F5 : Theme.accent;
                             Text {
                                 text: "保存设置";
-                                font-family: "MiSans Demibold";
+                                font-family: "MiSans";
+                                font-weight: 600;
                                 font-size: 13px;
                                 color: white;
                                 horizontal-alignment: center;
