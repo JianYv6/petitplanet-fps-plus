@@ -271,7 +271,7 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-tip-error: false;
 
     // 背景 UI 不透明度（0..100，仅作用于底色与流光层，实时生效并自动保存）
-    in-out property <int> window-opacity: 100;
+    in-out property <int> window-opacity: 35;
 
     // ── 液态玻璃 tile（Rust 折射渲染器每帧写入）──
     in property <image> card-tile;
@@ -361,18 +361,29 @@ export component AppWindow inherits Window {
         transform-scale: root.ui-scale;
         clip: true;
 
-        // ── 背景层（底色渐变 + 流光 + 薄纱）：整层 opacity 只调背景，文字与卡片不受影响 ──
+        // ── 背景层：底色与薄纱随「背景不透明度」平方衰减快速退净；彩色流光独立保留不跟着变淡 ──
+        // 1) 底色渐变 + 薄纱（平方曲线让滑块在中低区间就有明显通透感，到 0 时底色完全消失）
         Rectangle {
             width: 100%; height: 100%;
             background: transparent;
-            opacity: root.window-opacity / 100.0;
+            opacity: (root.window-opacity / 100.0) * (root.window-opacity / 100.0);
+            clip: true;
 
-            // ── 常驻底色：左粉 / 中白 / 右蓝。光团全飘到画外时也守得住构图 ──
             Rectangle {
                 width: 100%; height: 100%;
                 background: Theme.base-gradient;
             }
-            // ── 流动彩光：颜色随横向位置插值（左粉→淡紫→右蓝），光团只管往右漂 ──
+            Rectangle {
+                width: 100%; height: 100%;
+                background: Theme.veil;
+            }
+        }
+        // 2) 流动彩光层（不随背景底色透明度变淡，叠在模糊桌面或底色之上持续流动）
+        Rectangle {
+            width: 100%; height: 100%;
+            background: transparent;
+            clip: true;
+
             Glow {
                 cx: root.g1x; cy: root.g1y;
                 size: 1040px * root.g1s;
@@ -400,11 +411,6 @@ export component AppWindow inherits Window {
                 tint: root.g4t;
                 fade: root.g4t.with-alpha(0);
                 opacity: root.g4a;
-            }
-            // ── 极薄白纱，压一点彩度保证文字可读 ──
-            Rectangle {
-                width: 100%; height: 100%;
-                background: Theme.veil;
             }
         }
 
@@ -1094,7 +1100,7 @@ export component AppWindow inherits Window {
                                 color: Theme.text;
                             }
                             Text {
-                                text: "仅调背景与流光，文字图标保持清晰；调低后透出亚克力模糊背景";
+                                text: "仅调背景底色，文字图标清晰；调低底色退净，彩色流光保留并透出模糊背景";
                                 font-size: 11px;
                                 color: Theme.text-weak;
                             }

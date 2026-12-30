@@ -40,7 +40,7 @@ impl Default for Config {
             minimize_on_launch: false,
             auto_exit: false,
             target_fps: 120,
-            window_opacity: 100,
+            window_opacity: 35,
         }
     }
 }
@@ -261,11 +261,11 @@ unknown_key = foo
 
     #[test]
     fn opacity_defaults_and_clamps() {
-        assert_eq!(Config::default().window_opacity, 100);
+        assert_eq!(Config::default().window_opacity, 35);
         assert_eq!(parse("window_opacity = 10\n").window_opacity, 10);
         assert_eq!(parse("window_opacity = 0\n").window_opacity, 0);
         assert_eq!(parse("window_opacity = 999\n").window_opacity, 100);
-        assert_eq!(parse("window_opacity = abc\n").window_opacity, 100);
+        assert_eq!(parse("window_opacity = abc\n").window_opacity, 35);
         let mut cfg = Config::default();
         cfg.window_opacity = 55;
         assert_eq!(parse(&serialize(&cfg)).window_opacity, 55);

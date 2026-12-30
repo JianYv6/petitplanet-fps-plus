@@ -522,8 +522,8 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
     let dark = ctx.dark;
     let bg_alpha = ctx.bg_alpha;
 
-    // 玻璃本体填充 alpha：满背景不透明度时=1；背景透明时保留至少 0.30 雾面使文字清晰且玻璃不消失
-    let glass_body_a = if bg_alpha >= 0.999 { 1.0 } else { 0.30 + 0.70 * bg_alpha };
+    // 玻璃本体填充 alpha：满背景不透明度时=1；背景透明时保留约 0.16~0.25 薄雾，让流光与亚克力模糊透进玻璃
+    let glass_body_a = if bg_alpha >= 0.999 { 1.0 } else { 0.16 + 0.84 * bg_alpha };
     let body_a_base = if spec.kind == Kind::Glass { glass_body_a } else { 1.0 };
 
     let (sh_rgb, sh_a) = match spec.kind {
