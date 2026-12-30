@@ -529,7 +529,7 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
     let glass_body_a = if bg_alpha >= 0.999 { 1.0 } else { 0.16 + 0.84 * bg_alpha };
     let body_a_base = match spec.kind {
         Kind::Glass => glass_body_a,
-        Kind::ModalGlass => if dark { 0.78 } else { 0.80 },
+        Kind::ModalGlass => if dark { 0.95 } else { 0.96 },
         _ => 1.0,
     };
 
@@ -716,9 +716,10 @@ fn render_ctx_pixels(ctx: &SceneField, geom: &GeomTile, spec: &Spec, hover: Hove
                         }
                     }
                     if spec.kind == Kind::ModalGlass {
-                        // 奶白/深灰玻璃基底保证设置文字清晰，混入少量折射采样色透出流光色彩
+                        // 高不透明度本体隔绝背后锐利文字；边缘斜面多混折射采样色保留流光色晕，中心干净奶白保证可读
                         let base_c = if dark { (30.0, 38.0, 54.0) } else { (245.0, 248.0, 255.0) };
-                        c = over(base_c, c, 0.26);
+                        let mix_k = if edge > 0.25 { 0.46 } else { 0.20 };
+                        c = over(base_c, c, mix_k);
                     }
                     (c, hl)
                 }
