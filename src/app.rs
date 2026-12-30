@@ -276,14 +276,16 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, out: &[(f32, f32, f32, f32); 
     st.band_t += dt;
     let bt = st.band_t;
     let bands = [
-        (180.0 + (bt * 0.42).sin() * 38.0, 165.0 + (bt * 0.33).cos() * 20.0),
-        (465.0 + (bt * 0.36 + 1.3).sin() * 46.0, 285.0 + (bt * 0.41 + 0.6).sin() * 24.0),
-        (745.0 + (bt * 0.30 + 2.2).sin() * 40.0, 165.0 + (bt * 0.38 + 1.9).cos() * 22.0),
+        (135.0 + (bt * 0.42).sin() * 24.0, 185.0 + (bt * 0.33).cos() * 16.0),
+        (370.0 + (bt * 0.36 + 1.3).sin() * 28.0, 275.0 + (bt * 0.41 + 0.6).sin() * 20.0),
+        (625.0 + (bt * 0.30 + 2.2).sin() * 26.0, 250.0 + (bt * 0.38 + 1.9).cos() * 18.0),
+        (815.0 + (bt * 0.34 + 0.8).sin() * 22.0, 160.0 + (bt * 0.37 + 1.2).cos() * 16.0),
     ];
     st.bg.bands = bands;
     ui.set_b1x(bands[0].0); ui.set_b1y(bands[0].1);
     ui.set_b2x(bands[1].0); ui.set_b2y(bands[1].1);
     ui.set_b3x(bands[2].0); ui.set_b3y(bands[2].1);
+    ui.set_b4x(bands[3].0); ui.set_b4y(bands[3].1);
 
     // 浮动滑块目标槽位同步（点击预设 / 自定义滑块 / 外部改 target 均走这里驱动弹簧与流光扫边）
     let target_now = ui.get_target();

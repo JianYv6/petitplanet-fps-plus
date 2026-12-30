@@ -220,8 +220,10 @@ export component AppWindow inherits Window {
     in property <float> b1y: 165;
     in property <float> b2x: 465;
     in property <float> b2y: 285;
-    in property <float> b3x: 745;
-    in property <float> b3y: 165;
+    in property <float> b3x: 625;
+    in property <float> b3y: 250;
+    in property <float> b4x: 815;
+    in property <float> b4y: 160;
     in property <image> input-tile;
     in property <image> apply-tile;
     in property <image> apply-hover-tile;
@@ -350,37 +352,46 @@ export component AppWindow inherits Window {
                 opacity: root.g4a;
             }
 
-            // 3 条斜向流光色带（-24° 旋转矩形 + 水平 18%/82% 渐变，与 glass::sample_band 严格同一公式）
-            // 色带位置由 Rust 缓慢漂移驱动，透镜卡片与浮动滑块能把穿过的斜色带弯折出清晰折角
+            // 4 条斜向流光色带（-24° 旋转矩形 + 中心饱和彩脊渐变，与 glass::sample_band 严格同一公式）
             Rectangle {
-                width: 170px; height: 1800px;
+                width: 135px; height: 1800px;
                 x: root.b1x * 1px - self.width / 2;
                 y: root.b1y * 1px - self.height / 2;
                 transform-origin: { x: self.width / 2, y: self.height / 2 };
                 transform-rotation: -24deg;
                 background: Theme.dark
-                    ? @linear-gradient(90deg, rgba(236,108,168,0) 0%, rgba(236,108,168,0.30) 18%, rgba(236,108,168,0.30) 82%, rgba(236,108,168,0) 100%)
-                    : @linear-gradient(90deg, rgba(255,152,200,0) 0%, rgba(255,152,200,0.52) 18%, rgba(255,152,200,0.52) 82%, rgba(255,152,200,0) 100%);
+                    ? @linear-gradient(90deg, rgba(232,110,170,0) 0%, rgba(232,110,170,0.34) 20%, rgba(248,88,164,0.34) 50%, rgba(232,110,170,0.34) 80%, rgba(232,110,170,0) 100%)
+                    : @linear-gradient(90deg, rgba(255,186,214,0) 0%, rgba(255,186,214,0.60) 20%, rgba(250,116,176,0.60) 50%, rgba(255,186,214,0.60) 80%, rgba(255,186,214,0) 100%);
             }
             Rectangle {
-                width: 190px; height: 1800px;
+                width: 150px; height: 1800px;
                 x: root.b2x * 1px - self.width / 2;
                 y: root.b2y * 1px - self.height / 2;
                 transform-origin: { x: self.width / 2, y: self.height / 2 };
                 transform-rotation: -24deg;
                 background: Theme.dark
-                    ? @linear-gradient(90deg, rgba(76,146,250,0) 0%, rgba(76,146,250,0.32) 18%, rgba(76,146,250,0.32) 82%, rgba(76,146,250,0) 100%)
-                    : @linear-gradient(90deg, rgba(108,182,255,0) 0%, rgba(108,182,255,0.54) 18%, rgba(108,182,255,0.54) 82%, rgba(108,182,255,0) 100%);
+                    ? @linear-gradient(90deg, rgba(80,150,250,0) 0%, rgba(80,150,250,0.36) 20%, rgba(56,150,255,0.36) 50%, rgba(80,150,250,0.36) 80%, rgba(80,150,250,0) 100%)
+                    : @linear-gradient(90deg, rgba(156,208,255,0) 0%, rgba(156,208,255,0.62) 20%, rgba(64,154,255,0.62) 50%, rgba(156,208,255,0.62) 80%, rgba(156,208,255,0) 100%);
             }
             Rectangle {
-                width: 130px; height: 1800px;
+                width: 125px; height: 1800px;
                 x: root.b3x * 1px - self.width / 2;
                 y: root.b3y * 1px - self.height / 2;
                 transform-origin: { x: self.width / 2, y: self.height / 2 };
                 transform-rotation: -24deg;
                 background: Theme.dark
-                    ? @linear-gradient(90deg, rgba(146,100,236,0) 0%, rgba(146,100,236,0.26) 18%, rgba(146,100,236,0.26) 82%, rgba(146,100,236,0) 100%)
-                    : @linear-gradient(90deg, rgba(196,152,255,0) 0%, rgba(196,152,255,0.46) 18%, rgba(196,152,255,0.46) 82%, rgba(196,152,255,0) 100%);
+                    ? @linear-gradient(90deg, rgba(150,104,238,0) 0%, rgba(150,104,238,0.32) 20%, rgba(168,112,255,0.32) 50%, rgba(150,104,238,0.32) 80%, rgba(150,104,238,0) 100%)
+                    : @linear-gradient(90deg, rgba(214,186,255,0) 0%, rgba(214,186,255,0.58) 20%, rgba(170,118,250,0.58) 50%, rgba(214,186,255,0.58) 80%, rgba(214,186,255,0) 100%);
+            }
+            Rectangle {
+                width: 110px; height: 1800px;
+                x: root.b4x * 1px - self.width / 2;
+                y: root.b4y * 1px - self.height / 2;
+                transform-origin: { x: self.width / 2, y: self.height / 2 };
+                transform-rotation: -24deg;
+                background: Theme.dark
+                    ? @linear-gradient(90deg, rgba(236,120,150,0) 0%, rgba(236,120,150,0.30) 20%, rgba(248,98,138,0.30) 50%, rgba(236,120,150,0.30) 80%, rgba(236,120,150,0) 100%)
+                    : @linear-gradient(90deg, rgba(255,204,190,0) 0%, rgba(255,204,190,0.56) 20%, rgba(255,156,150,0.56) 50%, rgba(255,204,190,0.56) 80%, rgba(255,204,190,0) 100%);
             }
         }
 

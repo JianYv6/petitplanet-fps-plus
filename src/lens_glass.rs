@@ -113,7 +113,7 @@ fn render_lens_buffer<F: Fn(f32, f32) -> (f32, f32, f32)>(
     let bevel = (hw.min(hh) * 0.48).min(19.0).max(2.0);
     let bend = (m.bend_x, m.bend_y);
 
-    let blur_r = style.blur * 10.0;
+    let _blur_r = style.blur * 10.0;
     let tint_rgb = if dark { (40.8, 61.2, 86.7) } else { (247.35, 251.175, 255.0) };
     let tint_k = (style.tint + style.blur * 0.12 + if dark { 0.10 } else { 0.0 }).min(0.6);
 
@@ -325,7 +325,7 @@ fn render_lens_buffer<F: Fn(f32, f32) -> (f32, f32, f32)>(
 
             // 合成玻璃外阴影与玻璃本体（straight alpha）
             let d_sh = lens_sdf(px_local, py_local - 5.0, hw, hh, rad, bend);
-            let sh_a = if shadow_alpha > 0.0 { ((-d_sh.max(0.0) / 7.0).exp() * shadow_alpha) } else { 0.0 };
+            let sh_a = if shadow_alpha > 0.0 { (-d_sh.max(0.0) / 7.0).exp() * shadow_alpha } else { 0.0 };
             let body_a = cov;
             let a_out = body_a + sh_a * (1.0 - body_a);
             if a_out <= 1e-5 {
@@ -447,4 +447,5 @@ pub fn render_dock_thumb(
         0.20,
     ))
 }
+
 

@@ -81,12 +81,12 @@ pub struct Background {
     /// 背景 UI（底色渐变 + 流光 + 薄纱）的不透明度（0..1），文字/玻璃内容不受其影响
     pub bg_alpha: f32,
     /// 3 条斜向流光色带的当前中心位置（逻辑坐标），角度固定 -24°
-    pub bands: [(f32, f32); 3],
+    pub bands: [(f32, f32); 4],
 }
 
 impl Background {
     pub fn new(dark: bool) -> Self {
-        Self { dark, glows: [GlowParam::default(); 4], bg_alpha: 1.0, bands: [(288.0, 200.0), (560.0, 290.0), (740.0, 155.0)] }
+        Self { dark, glows: [GlowParam::default(); 4], bg_alpha: 1.0, bands: [(135.0, 185.0), (370.0, 275.0), (625.0, 250.0), (815.0, 160.0)] }
     }
 
     /// 复刻窗口背景色（设计坐标，返回 0..255 RGB，不含 bg_alpha）。
@@ -1121,27 +1121,36 @@ pub fn render_chips_and_controls(ctx: &SceneField) -> (Vec<Image>, Image, Image,
 
 /// 斜向色带几何参数（角度 -24°，宽 170/190/130 逻辑像素，与 Slint 端 Rectangle 完全一致）
 pub const BAND_ANGLE_DEG: f32 = -24.0;
-pub const BAND_WIDTHS: [f32; 3] = [170.0, 190.0, 130.0];
+pub const BAND_WIDTHS: [f32; 4] = [135.0, 150.0, 125.0, 110.0];
 
 #[inline]
 fn band_alpha_t(t: f32) -> f32 {
-    // 0..0.3 线性升到 1，0.3..0.7 平台，0.7..1.0 线性降到 0（对应渐变 stops 0/30%/70%/100%）
+    // 0..20% 升、20%..80% 平台、80%..100% 降（对应渐变 stops 0/20%/80%/100%）
     if t <= 0.0 || t >= 1.0 { 0.0 }
-    else if t < 0.18 { t / 0.18 }
-    else if t > 0.82 { (1.0 - t) / 0.18 }
+    else if t < 0.20 { t / 0.20 }
+    else if t > 0.80 { (1.0 - t) / 0.20 }
     else { 1.0 }
 }
 
+/// 返回 (边缘基色 c_base, 中心饱和脊色 c_mid, 峰值 alpha)
+/// 色带中心带一条高饱和彩脊，让透镜在色带内部也能弯折出鲜明色彩流动
 #[inline]
-fn band_params(dark: bool, i: usize) -> ((f32, f32, f32), f32) {
+fn band_params(dark: bool, i: usize) -> ((f32, f32, f32), (f32, f32, f32), f32) {
     match (dark, i) {
-        (false, 0) => ((255.0, 152.0, 200.0), 0.52),
-        (false, 1) => ((108.0, 182.0, 255.0), 0.54),
-        (false, _) => ((196.0, 152.0, 255.0), 0.46),
-        (true, 0) => ((236.0, 108.0, 168.0), 0.30),
-        (true, 1) => ((76.0, 146.0, 250.0), 0.32),
-        (true, _) => ((146.0, 100.0, 236.0), 0.26),
+        (false, 0) => ((255.0, 186.0, 214.0), (250.0, 116.0, 176.0), 0.60),
+        (false, 1) => ((156.0, 208.0, 255.0), (64.0, 154.0, 255.0), 0.62),
+        (false, 2) => ((214.0, 186.0, 255.0), (170.0, 118.0, 250.0), 0.58),
+        (false, _) => ((255.0, 204.0, 190.0), (255.0, 156.0, 150.0), 0.56),
+        (true, 0) => ((232.0, 110.0, 170.0), (248.0, 88.0, 164.0), 0.34),
+        (true, 1) => ((80.0, 150.0, 250.0), (56.0, 150.0, 255.0), 0.36),
+        (true, 2) => ((150.0, 104.0, 238.0), (168.0, 112.0, 255.0), 0.32),
+        (true, _) => ((236.0, 120.0, 150.0), (248.0, 98.0, 138.0), 0.30),
     }
+}
+
+#[inline]
+fn mix_rgb(a: (f32, f32, f32), b: (f32, f32, f32), u: f32) -> (f32, f32, f32) {
+    (a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u, a.2 + (b.2 - a.2) * u)
 }
 
 /// 给定 Slint 旋转矩形（中心 bx,by、宽 w、角度 BAND_ANGLE_DEG）下某点的颜色叠加
@@ -1150,12 +1159,17 @@ pub fn sample_band(dark: bool, i: usize, x: f32, y: f32, bx: f32, by: f32, dst: 
     let (sin_a, cos_a) = a.sin_cos();
     let dx = x - bx;
     let dy = y - by;
-    // 顺时针旋转 a 的逆变换：局部 lx = dx*cos a + dy*sin a
     let lx = dx * cos_a + dy * sin_a;
     let w = BAND_WIDTHS[i];
     let t = (lx + w * 0.5) / w;
     let k = band_alpha_t(t);
     if k <= 0.001 { return dst; }
-    let (rgb, amax) = band_params(dark, i);
+    let (cb, cm, amax) = band_params(dark, i);
+    // RGB 插值与 Slint @linear-gradient stops (0%, 20%, 50%, 80%, 100%) 严格一致
+    let rgb = if t < 0.5 {
+        mix_rgb(cb, cm, ((t - 0.2) / 0.3).clamp(0.0, 1.0))
+    } else {
+        mix_rgb(cm, cb, ((t - 0.5) / 0.3).clamp(0.0, 1.0))
+    };
     over(dst, rgb, amax * k)
 }
