@@ -9,10 +9,11 @@
 
 ## 下载
 
-[v0.4](https://github.com/JianYv6/petitplanet-fps-plus/releases/tag/v0.4) · 单文件、免安装、无需运行库，双击即用。
+[Releases](https://github.com/JianYv6/petitplanet-fps-plus/releases) · 单文件、免安装、无需运行库，双击即用。
 
 ## 更新日志
 
+- **v0.5** — 液态玻璃 UI：CPU 逐像素真折射（Lens 光学配方：边缘透镜折射 + 轻微色散 + 高光/焦散，背景为移植小米 HyperOS 官方 `OS3_BG_FRAG` 的粉紫蓝丝绸流光，无需截屏）；左侧大卡片、目标帧率进度条轨道与选中滑块均为实时折射玻璃贴图，按设备像素倍率 1:1 光栅化；`#1E78F4` 蓝实色进度条 + 液态玻璃轨道，点击/拖动直接跟手；预设按钮果冻弹簧滑块、hover 柔光斑弹簧跟随、数字滚轮切换、非法输入琥珀描边 + 衰减横震、主按钮 hover 斜光扫过；窗口固定完全不透明；停止解锁与退出软件统一将帧率上限写回 `60` 还原；最小化 / 收进托盘时暂停流光并释放全部贴图与派生缓存，恢复前同步重建、无闪白；新增已知偏移代码指令交叉校验（版本更新后地址失效自动回退特征码扫描），修复护栏/断线重连时主按钮状态不同步、固定窗口边缘误显拉伸光标、设置弹窗提示折行挤压按钮等问题。
 - **v0.4** — 合并 PR [#5](https://github.com/JianYv6/petitplanet-fps-plus/pull/5)（停止/退出自动恢复原帧率、单实例防多开并唤醒已有实例、配置文件迁移至 `%APPDATA%`）；按用户习惯定制窗口按钮：`—` 最小化到任务栏，新增标题栏托盘图标按钮收进系统托盘，`✕` 直接关闭程序；修复双击标题栏误最大化、最小化时暂停流光动画；默认目标帧率 120。
 - **v0.3** — 合并 PR [#4](https://github.com/JianYv6/petitplanet-fps-plus/pull/4)（无感启动、主界面/托盘快捷启动游戏、关闭游戏自动退出、四级游戏路径自动检测）；配置文件移至游戏目录下的 `PetitPlanetFPS+.ini`，不再在 exe 同目录生成 ini 或日志文件；默认目标帧率 120，版本号同步升至 v0.3。
 - **v0.2** — 修复 2560×1440 + 显示缩放 100% 下界面整体向左上偏移的问题（[#1](https://github.com/JianYv6/petitplanet-fps-plus/issues/1)）：`content` 的 `transform-scale` 原点改为左上角，与居中算式对齐；窗口版本号同步更新。
@@ -57,8 +58,8 @@
 
 ## 构建
 
-需要 Rust MSVC 工具链（UI 用 Skia 渲染器，**不支持 mingw 目标**——
-OpenGL/软件渲染无法让 DWM 系统亚克力生效，见下）：
+需要 Rust MSVC 工具链（UI 用 Slint + FemtoVG(OpenGL) 渲染器，**不支持 mingw 目标**——
+mingw 下 DWM 亚克力/圆角等窗口效果无法按预期生效，见下）：
 
 ```bash
 cargo build --release

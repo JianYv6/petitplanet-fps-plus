@@ -76,17 +76,17 @@ impl TitlebarAdapter<AppWindow> for GlobalWindowControlsAdapter {
         if controls.get_close_pressed() != close { controls.set_close_pressed(close); }
     }
 
-    fn on_minimize_clicked(&self, component: &AppWindow, _frame: &WindowFrame<AppWindow>) {
+    fn on_minimize_clicked(&self, component: &AppWindow) {
         let controls = component.global::<crate::WindowControls>();
         controls.invoke_minimize();
     }
 
-    fn on_maximize_clicked(&self, component: &AppWindow, _frame: &WindowFrame<AppWindow>) {
+    fn on_maximize_clicked(&self, component: &AppWindow) {
         let controls = component.global::<crate::WindowControls>();
         controls.invoke_maximize();
     }
 
-    fn on_close_clicked(&self, component: &AppWindow, _frame: &WindowFrame<AppWindow>) {
+    fn on_close_clicked(&self, component: &AppWindow) {
         let controls = component.global::<crate::WindowControls>();
         controls.invoke_close();
     }
@@ -101,7 +101,7 @@ impl TitlebarAdapter<AppWindow> for GlobalWindowControlsAdapter {
         if controls.get_tray_pressed() != pressed { controls.set_tray_pressed(pressed); }
     }
 
-    fn on_tray_clicked(&self, component: &AppWindow, _frame: &WindowFrame<AppWindow>) {
+    fn on_tray_clicked(&self, component: &AppWindow) {
         let controls = component.global::<crate::WindowControls>();
         controls.invoke_tray();
     }
@@ -129,13 +129,10 @@ pub fn setup_global_window_controls(
     });
 
     // 3. 绑定 UI 回调到 WindowFrame / 3. Bind UI callbacks to WindowFrame
+    //    说明：close / minimize / maximize 的最终行为由应用层（app.rs）负责绑定——
+    //    关闭要退出进程并还原帧率、最小化要走原生 ShowWindow 并暂停动画；
+    //    这里只绑定通用的标题栏拖拽与双击（最大化开关本身由 can_maximize 决定，固定尺寸窗口下不生效）。
     let can_maximize = buttons.show_maximize;
-    let f_max = frame.clone();
-    controls.on_maximize(move || {
-        if can_maximize {
-            f_max.toggle_maximized();
-        }
-    });
 
     let f_dbl = frame.clone();
     controls.on_double_click(move || {
@@ -144,18 +141,7 @@ pub fn setup_global_window_controls(
         }
     });
 
-    let f_close = frame.clone();
-    controls.on_close(move || {
-        f_close.close();
-    });
-
-    let f_drag = frame.clone();
     controls.on_drag(move || {
-        f_drag.drag();
-    });
-
-    let f_min = frame.clone();
-    controls.on_minimize(move || {
-        f_min.minimize();
+        frame.drag();
     });
 }

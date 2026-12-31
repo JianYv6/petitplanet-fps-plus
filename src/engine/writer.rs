@@ -6,38 +6,18 @@ use std::time::{Duration, Instant};
 use super::process::{self, read_u32, write_u32};
 use super::{locate, Command, Method, State, Status, FPS_MAX, FPS_MIN, WRITE_INTERVAL_MS};
 
-/// 记录解锁前游戏的原生帧率上限与最近一次写入的值，用于停止/退出时安全还原。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct RestoreTracker {
-    original_fps: Option<u32>,
-    last_written: Option<u32>,
-}
+/// 停止解锁 / 退出软件时固定还原的帧率上限（游戏原生默认 60 帧，固定写回 60，不跟随临时界面限制值）。
+pub const DEFAULT_RESTORE_FPS: u32 = 60;
 
-impl RestoreTracker {
-    /// 写入前记录原值：若当前内存值不是目标值且不是我们上次写入的值，说明它来自游戏自身。
-    fn note_before_write(&mut self, current_mem: u32, target: u32) {
-        if current_mem != target && self.last_written != Some(current_mem) {
-            self.original_fps = Some(current_mem);
-        }
+/// 判断停止解锁时是否应把内存写回默认上限 60。
+/// 仅当「本进程确实被我们写入过」且「当前内存可读且数值在帧率护栏内（地址仍有效）」时返回 `Some(60)`。
+fn plan_restore_default(current_mem: Option<u32>, wrote_pid: Option<u32>, session_pid: u32) -> Option<u32> {
+    if wrote_pid != Some(session_pid) {
+        return None;
     }
-
-    fn mark_written(&mut self, written: u32) {
-        self.last_written = Some(written);
-    }
-
-    /// 仅当内存仍保持我们上次写入的值、且与原值不同时，返回需要还原的原值。
-    fn restore_target(&self, current_mem: u32) -> Option<u32> {
-        let orig = self.original_fps?;
-        let last = self.last_written?;
-        if current_mem == last && orig != current_mem {
-            Some(orig)
-        } else {
-            None
-        }
-    }
-
-    fn clear_written(&mut self) {
-        self.last_written = None;
+    match current_mem {
+        Some(v) if locate::looks_like_cap(v) => Some(DEFAULT_RESTORE_FPS),
+        _ => None,
     }
 }
 
@@ -47,23 +27,19 @@ struct Session {
     base: u64,
     addr: u64,
     method: Method,
-    tracker: RestoreTracker,
 }
 
 impl Session {
     fn attach() -> Option<Self> {
         let pid = process::find_game_pid()?;
         let handle = process::open_game(pid)?;
-        let base = process::module_base(pid, "UnityPlayer.dll")?;
+        // module_base 失败（游戏刚启动 DLL 尚未加载等）时必须先关闭已打开的进程句柄，否则每次重试泄漏一个句柄
+        let Some(base) = process::module_base(pid, "UnityPlayer.dll") else {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
+            return None;
+        };
         match locate::locate(handle, base) {
-            Some((addr, method)) => Some(Self {
-                handle,
-                pid,
-                base,
-                addr,
-                method,
-                tracker: RestoreTracker::default(),
-            }),
+            Some((addr, method)) => Some(Self { handle, pid, base, addr, method }),
             None => {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
                 None
@@ -71,23 +47,14 @@ impl Session {
         }
     }
 
-    fn restore_original(&mut self) -> Option<u32> {
-        if self.tracker.last_written.is_none() {
-            return None;
-        }
+    /// 停止解锁/退出时把内存写回固定默认上限 60，返回写后实际读回的值。
+    fn restore_default_cap(&mut self, wrote_pid: Option<u32>) -> Option<u32> {
         let cur = read_u32(self.handle, self.addr);
-        let to_write = cur
-            .filter(|&v| locate::looks_like_cap(v))
-            .and_then(|v| self.tracker.restore_target(v));
-        self.tracker.clear_written();
-        if let Some(orig) = to_write {
-            if write_u32(self.handle, self.addr, orig) {
-                Some(read_u32(self.handle, self.addr).unwrap_or(orig))
-            } else {
-                None
-            }
+        let to_write = plan_restore_default(cur, wrote_pid, self.pid)?;
+        if write_u32(self.handle, self.addr, to_write) {
+            Some(read_u32(self.handle, self.addr).unwrap_or(to_write))
         } else {
-            cur.filter(|&v| locate::looks_like_cap(v))
+            None
         }
     }
 
@@ -115,6 +82,8 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
     let mut target: u32 = 120;
     let mut running = false;
     let mut session: Option<Session> = None;
+    // 记录当前被写入过的游戏 PID：放在 Session 外面，断线重连更换 Session 后依然记得需要还原
+    let mut wrote_pid: Option<u32> = None;
     let mut status = Status::default();
     let mut last_emit = Instant::now();
     let mut last_write = Instant::now();
@@ -122,14 +91,15 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
     let mut next_cmd: Option<Command> = None;
 
     macro_rules! emit {
-        ($force:expr) => {
+        ($force:expr) => {{
+            status.running = running;
             if $force || last_emit.elapsed() >= Duration::from_millis(200) {
                 if status_tx.send(status.clone()).is_err() {
                     return;
                 }
                 last_emit = Instant::now();
             }
-        };
+        }};
     }
 
     loop {
@@ -144,11 +114,6 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
                 Command::Start => running = true,
                 Command::Stop => {
                     running = false;
-                    if let Some(s) = session.as_mut() {
-                        if let Some(v) = s.restore_original() {
-                            status.mem_value = v;
-                        }
-                    }
                     if status.state == State::Running {
                         status.state = State::Attached;
                     }
@@ -156,7 +121,7 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
                 }
                 Command::Quit => {
                     if let Some(mut s) = session.take() {
-                        let _ = s.restore_original();
+                        let _ = s.restore_default_cap(wrote_pid);
                         s.close();
                     }
                     return;
@@ -167,6 +132,10 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
         // ---- 连接 ----
         if session.is_none() {
             if let Some(s) = Session::attach() {
+                // 若换了新的游戏进程（旧进程已退出），旧进程的写入记录作废
+                if wrote_pid.is_some() && wrote_pid != Some(s.pid) {
+                    wrote_pid = None;
+                }
                 status.pid = s.pid;
                 status.method = s.method;
                 status.mem_value = read_u32(s.handle, s.addr).unwrap_or(0);
@@ -210,21 +179,18 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
                 status.state = State::Guard;
                 emit!(true);
 
-                if let Some(base) = process::module_base(s.pid, "UnityPlayer.dll") {
-                    if let Some((addr, method)) = locate::locate(s.handle, base) {
-                        let s = session.as_mut().unwrap();
-                        s.base = base;
-                        if s.addr != addr {
-                            s.tracker = RestoreTracker::default();
-                        }
-                        s.addr = addr;
-                        s.method = method;
-                        status.method = method;
-                        wait_cmd(&cmd_rx, Duration::from_millis(100), &mut next_cmd);
-                        continue;
-                    }
+                if let Some(base) = process::module_base(s.pid, "UnityPlayer.dll")
+                    && let Some((addr, method)) = locate::locate(s.handle, base)
+                {
+                    let s = session.as_mut().unwrap();
+                    s.base = base;
+                    s.addr = addr;
+                    s.method = method;
+                    status.method = method;
+                    wait_cmd(&cmd_rx, Duration::from_millis(100), &mut next_cmd);
+                    continue;
                 }
-                // 重定位失败：断开，回到等待
+                // 重定位失败：断开回到等待（局部 running / wrote_pid 不受影响，重连后据此继续或补还原 60）
                 if let Some(s) = session.take() {
                     s.close();
                 }
@@ -235,14 +201,25 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
             }
         }
 
+        // ---- 停止还原：停止解锁后把内存写回固定默认上限 60 ----
+        // 放在主循环而非 Stop 指令分支里：断连期间点停止也能在重连后自动补做这次还原。
+        if !running && wrote_pid == Some(s.pid) {
+            if let Some(s_mut) = session.as_mut()
+                && let Some(v) = s_mut.restore_default_cap(wrote_pid)
+            {
+                status.mem_value = v;
+            }
+            wrote_pid = None;
+            emit!(true);
+        }
+
         // ---- 写入 ----
         // 只在值被游戏改回去时才写：地图、结算等界面会把 targetFrameRate 重新初始化，
         // 这里每轮都从内存读一次，发现漂了就补回去，没漂就一次都不碰。
         if running && status.mem_value != target && last_write.elapsed() >= Duration::from_millis(WRITE_INTERVAL_MS) {
             let s = session.as_mut().unwrap();
-            s.tracker.note_before_write(status.mem_value, target);
             if write_u32(s.handle, s.addr, target) {
-                s.tracker.mark_written(target);
+                wrote_pid = Some(s.pid);
                 status.writes += 1;
                 status.mem_value = read_u32(s.handle, s.addr).unwrap_or(target);
                 last_write = Instant::now();
@@ -265,71 +242,26 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
 
 #[cfg(test)]
 mod tests {
-    use super::RestoreTracker;
+    use super::{plan_restore_default, DEFAULT_RESTORE_FPS};
 
     #[test]
-    fn basic_capture_and_restore() {
-        let mut tracker = RestoreTracker::default();
-        tracker.note_before_write(60, 120);
-        tracker.mark_written(120);
-        assert_eq!(tracker.restore_target(120), Some(60));
+    fn restore_is_fixed_60_regardless_of_temp_map_30() {
+        // 游戏原生 60 -> 解锁 120 -> 地图临时回落 30 -> 再补写 120：停止时始终固定写回 60
+        assert_eq!(plan_restore_default(Some(120), Some(1001), 1001), Some(DEFAULT_RESTORE_FPS));
+        assert_eq!(DEFAULT_RESTORE_FPS, 60);
     }
 
     #[test]
-    fn target_change_while_running_preserves_original() {
-        let mut tracker = RestoreTracker::default();
-        tracker.note_before_write(60, 120);
-        tracker.mark_written(120);
-
-        tracker.note_before_write(120, 144);
-        tracker.mark_written(144);
-        assert_eq!(tracker.restore_target(144), Some(60));
+    fn no_restore_when_never_written_or_different_process() {
+        assert_eq!(plan_restore_default(Some(120), None, 1001), None);
+        assert_eq!(plan_restore_default(Some(120), Some(2002), 1001), None);
     }
 
     #[test]
-    fn game_updating_native_cap_updates_original() {
-        let mut tracker = RestoreTracker::default();
-        tracker.note_before_write(30, 120);
-        tracker.mark_written(120);
-
-        // 游戏自身把帧率改成了 60，随后工具重新写入 120
-        tracker.note_before_write(60, 120);
-        tracker.mark_written(120);
-        assert_eq!(tracker.restore_target(120), Some(60));
-    }
-
-    #[test]
-    fn noop_when_never_written_or_overwritten_by_game() {
-        let mut tracker = RestoreTracker::default();
-        assert_eq!(tracker.restore_target(60), None);
-
-        tracker.note_before_write(60, 120);
-        tracker.mark_written(120);
-        // 游戏已经把内存改回 90，不应再盲写 60 覆盖游戏的新值
-        assert_eq!(tracker.restore_target(90), None);
-    }
-
-    #[test]
-    fn stop_then_restart_cycle() {
-        let mut tracker = RestoreTracker::default();
-        tracker.note_before_write(60, 120);
-        tracker.mark_written(120);
-        assert_eq!(tracker.restore_target(120), Some(60));
-        tracker.clear_written();
-
-        tracker.note_before_write(60, 144);
-        tracker.mark_written(144);
-        assert_eq!(tracker.restore_target(144), Some(60));
-    }
-
-    #[test]
-    fn noop_when_original_equals_current_mem() {
-        let mut tracker = RestoreTracker::default();
-        tracker.note_before_write(60, 120);
-        tracker.mark_written(120);
-
-        tracker.note_before_write(120, 60);
-        tracker.mark_written(60);
-        assert_eq!(tracker.restore_target(60), None);
+    fn no_restore_when_current_mem_out_of_guard_or_unreadable() {
+        assert_eq!(plan_restore_default(None, Some(1001), 1001), None);
+        assert_eq!(plan_restore_default(Some(0), Some(1001), 1001), None);
+        assert_eq!(plan_restore_default(Some(19), Some(1001), 1001), None);
+        assert_eq!(plan_restore_default(Some(1001), Some(1001), 1001), None);
     }
 }

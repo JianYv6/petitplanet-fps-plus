@@ -3,7 +3,6 @@
 use i_slint_backend_winit::WinitWindowAccessor;
 use slint::ComponentHandle;
 use slint::Window;
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use tracing::warn;
@@ -11,20 +10,26 @@ use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
-use ::windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use ::windows::Win32::UI::HiDpi::GetDpiForWindow;
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS, TrackMouseEvent,
 };
 use ::windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
-    HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
-    SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SetWindowPos, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE,
+    GetWindowRect, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IsZoomed, NCCALCSIZE_PARAMS,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SetWindowPos,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE,
+    WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SHOWWINDOW, WM_SIZE,
 };
-use winit::platform::windows::WindowExtWindows;
+
+static SHOW_RESTORE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// 注册「窗口即将显示或从最小化还原」钩子（在主线程同步执行，先于窗口恢复后的第一帧绘制）。
+/// 用于隐藏/最小化期间释放贴图缓存后，在画面真正画出来之前把贴图同步补齐，避免恢复瞬间闪空白。
+pub fn set_show_restore_hook(f: fn()) {
+    let _ = SHOW_RESTORE_HOOK.set(f);
+}
 
 /// 自定义非客户区命中码：标题栏「收进系统托盘」按钮（避开系统保留 HT 常量 0~21）
 pub const HTTRAYBUTTON: usize = 100;
@@ -90,40 +95,16 @@ pub trait TitlebarAdapter<T: ComponentHandle>: Send + Sync + 'static {
     }
 
     /// 托盘按钮点击回调
-    fn on_tray_clicked(&self, component: &T, frame: &WindowFrame<T>) {
-        let _ = (component, frame);
-    }
+    fn on_tray_clicked(&self, component: &T);
 
     /// 点击最小化按钮
-    fn on_minimize_clicked(&self, component: &T, frame: &WindowFrame<T>) {
-        let _ = component;
-        frame.minimize();
-    }
+    fn on_minimize_clicked(&self, component: &T);
 
     /// 点击最大化/还原按钮
-    fn on_maximize_clicked(&self, component: &T, frame: &WindowFrame<T>) {
-        let _ = component;
-        frame.toggle_maximized();
-    }
+    fn on_maximize_clicked(&self, component: &T);
 
     /// 点击关闭按钮
-    fn on_close_clicked(&self, component: &T, frame: &WindowFrame<T>) {
-        let _ = component;
-        frame.close();
-    }
-}
-
-/// 默认空适配器（仅提供基础边缘拉伸与原生阴影，不拦截非客户区控制按钮）
-pub struct SimpleBorderlessAdapter;
-impl<T: ComponentHandle> TitlebarAdapter<T> for SimpleBorderlessAdapter {
-    fn metrics(&self, _component: &T) -> TitlebarMetrics {
-        TitlebarMetrics {
-            show_minimize: false,
-            show_maximize: false,
-            show_close: false,
-            ..Default::default()
-        }
-    }
+    fn on_close_clicked(&self, component: &T);
 }
 
 /// 最大化状态变更回调类型
@@ -165,19 +146,6 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
         }
     }
 
-    /// 根据窗口 DPI 动态获取系统标准拉伸边框宽度（SM_CXSIZEFRAME + SM_CXPADDEDBORDER）
-    fn get_resize_border_width(hwnd: HWND) -> i32 {
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
-        if dpi != 0 {
-            unsafe {
-                GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
-                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-            }
-        } else {
-            8
-        }
-    }
-
     /// 设置最大化状态变更的回调函数
     pub fn on_maximized_changed<F>(&self, callback: F)
     where
@@ -202,28 +170,10 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
         self.with_window(|w| w.set_maximized(!w.is_maximized()));
     }
 
-    /// 最小化窗口
-    pub fn minimize(&self) {
-        self.with_window(|w| w.set_minimized(true));
-    }
-
-    /// 关闭/隐藏当前窗口
-    pub fn close(&self) {
-        self.with_window(|w| w.hide());
-    }
-
     /// 开始拖拽窗口（调用 winit 的原生拖拽）
     pub fn drag(&self) {
         self.with_winit_window(|window| {
             let _ = window.drag_window();
-        });
-    }
-
-    /// 启用无边框窗口阴影（DWM 渲染）
-    /// Enable undecorated window shadow (DWM-rendered)
-    pub fn set_undecorated_shadow(&self) {
-        self.with_winit_window(|window| {
-            window.set_undecorated_shadow(true);
         });
     }
 
@@ -235,58 +185,8 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
             .and_then(|c| c.window().with_winit_window(|w| f(w)))
     }
 
-    /// 应用无边框窗口样式与子类化
-    pub fn apply(&self) {
-        self.with_winit_window(|window| {
-            let Some(hwnd) = Self::get_hwnd(window) else {
-                warn!("Failed to extract HWND from winit window");
-                return;
-            };
-
-            // 1. 恢复无边框窗口阴影
-            window.set_undecorated_shadow(true);
-
-            // 2. 无边框窗口阴影修复（DwmExtendFrameIntoClientArea 1px 延伸触发 DWM 阴影渲染）
-            //    Undecorated window shadow fix — extends frame by 1px to trigger DWM shadow rendering
-            //    必须使用此技巧，否则 Win11 上垂直最大化（贴靠顶部）会导致阴影效果消失
-            //    Required: without this trick, vertical maximization (snap to top) on Win11 causes shadow to disappear
-            {
-                use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
-                use windows::Win32::UI::Controls::MARGINS;
-
-                let margins = MARGINS {
-                    cxLeftWidth: 0,
-                    cxRightWidth: 0,
-                    cyTopHeight: 0,
-                    cyBottomHeight: 1,
-                };
-                unsafe {
-                    if let Err(e) = DwmExtendFrameIntoClientArea(hwnd, &margins) {
-                        warn!("DwmExtendFrameIntoClientArea failed: {e}");
-                    }
-                }
-            }
-
-            // 3. 安装自定义窗口过程（子类化）
-            Self::install_custom_frame(hwnd, self.state.clone());
-
-            // 4. 触发 SWP_FRAMECHANGED 通知 DWM 刷新非客户区 metrics 与 Snap Layouts 缓存
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                );
-            }
-        });
-    }
-
-    /// 仅使用 HWND 安装子类化（用于 CBT Hook 等无法访问 winit 窗口的场景）
-    /// Install subclassing using only HWND (for CBT Hook scenarios where winit window is unavailable)
+    /// 使用主窗口 HWND 安装无边框子类化与阴影扩展（由 `app.rs::setup_native_window` 在拿到真实主窗口句柄后调用）
+    /// Install borderless subclassing and shadow extension on the main window HWND.
     pub fn apply_to_hwnd(&self, hwnd: HWND) {
         // 无边框窗口阴影修复（所有 Windows 版本均需，否则 DWM 不渲染阴影）
         // Undecorated window shadow fix (required on all Windows versions, otherwise DWM won't render shadow)
@@ -323,17 +223,6 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
             );
-        }
-    }
-
-    /// 从 winit 窗口获取 Windows HWND
-    fn get_hwnd(window: &winit::window::Window) -> Option<HWND> {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-        let handle = window.window_handle().ok()?;
-        match handle.as_raw() {
-            RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut c_void)),
-            _ => None,
         }
     }
 
@@ -417,6 +306,20 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                             cb(&component, is_max);
                         }
                     });
+                }
+                if size_type != SIZE_MINIMIZED
+                    && let Some(hook) = SHOW_RESTORE_HOOK.get()
+                {
+                    hook();
+                }
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            }
+
+            WM_SHOWWINDOW => {
+                if wparam.0 != 0
+                    && let Some(hook) = SHOW_RESTORE_HOOK.get()
+                {
+                    hook();
                 }
                 unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
             }
@@ -532,35 +435,8 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                     }
                 }
 
-                // 2. 判定窗口边缘拉伸区域
-                if !is_zoomed {
-                    let border_width = Self::get_resize_border_width(hwnd);
-                    let left = x - rect.left < border_width;
-                    let right = rect.right - x <= border_width;
-                    let top = y - rect.top < border_width;
-                    let bottom = rect.bottom - y <= border_width;
-
-                    if top || bottom || left || right {
-                        let hit = if top && left {
-                            HTTOPLEFT
-                        } else if top && right {
-                            HTTOPRIGHT
-                        } else if bottom && left {
-                            HTBOTTOMLEFT
-                        } else if bottom && right {
-                            HTBOTTOMRIGHT
-                        } else if top {
-                            HTTOP
-                        } else if bottom {
-                            HTBOTTOM
-                        } else if left {
-                            HTLEFT
-                        } else {
-                            HTRIGHT
-                        };
-                        return LRESULT(hit as isize);
-                    }
-                }
+                // 2. 固定尺寸窗口（min-width == max-width）：不返回边缘拉伸命中码，
+                //    避免鼠标贴到窗口边缘显示拉伸光标却拖不动窗口。
 
                 // 3. 客户区
                 LRESULT(HTCLIENT as isize)
@@ -588,7 +464,7 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                                 let is_close = pressed_code == HTCLOSE as usize;
                                 adapter.set_pressed(&component, is_min, is_max, is_close);
                                 adapter.set_hover(&component, false, false, false);
-                                adapter.set_tray_pressed(&component, pressed_code == HTTRAYBUTTON as usize);
+                                adapter.set_tray_pressed(&component, pressed_code == HTTRAYBUTTON);
                             } else {
                                 adapter.set_pressed(&component, false, false, false);
                                 adapter.set_hover(&component, false, false, false);
@@ -597,7 +473,7 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                             let is_min = hit == HTMINBUTTON as usize;
                             let is_max = hit == HTMAXBUTTON as usize;
                             let is_close = hit == HTCLOSE as usize;
-                            let is_tray = hit == HTTRAYBUTTON as usize;
+                            let is_tray = hit == HTTRAYBUTTON;
                             adapter.set_hover(&component, is_min, is_max, is_close);
                             adapter.set_pressed(&component, false, false, false);
                             adapter.set_tray_hover(&component, is_tray);
@@ -638,7 +514,7 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                 if wparam.0 == HTMINBUTTON as usize
                     || wparam.0 == HTMAXBUTTON as usize
                     || wparam.0 == HTCLOSE as usize
-                    || wparam.0 == HTTRAYBUTTON as usize =>
+                    || wparam.0 == HTTRAYBUTTON =>
             {
                 if !state_ptr.is_null() {
                     let state = unsafe { &*state_ptr };
@@ -655,15 +531,15 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                             hit == HTCLOSE as usize,
                         );
                         adapter.set_hover(&component, false, false, false);
-                        adapter.set_tray_pressed(&component, hit == HTTRAYBUTTON as usize);
+                        adapter.set_tray_pressed(&component, hit == HTTRAYBUTTON);
                         adapter.set_tray_hover(&component, false);
                     });
                 }
                 LRESULT(0)
             }
 
-            // 标题栏按钮释放
-            WM_NCLBUTTONUP | WM_LBUTTONUP => {
+            // 标题栏按钮释放（仅非客户区抬起携带 HT 命中码，才可判定为按钮点击）
+            WM_NCLBUTTONUP => {
                 let hit = wparam.0;
                 if !state_ptr.is_null() {
                     let state = unsafe { &*state_ptr };
@@ -671,14 +547,6 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
 
                     let weak = state.weak.clone();
                     let adapter = state.adapter.clone();
-                    let frame = WindowFrame {
-                        state: Arc::new(FrameState {
-                            weak: state.weak.clone(),
-                            adapter: state.adapter.clone(),
-                            on_maximized: Mutex::new(None),
-                            pressed_hit: Mutex::new(None),
-                        }),
-                    };
 
                     let _ = weak.upgrade_in_event_loop(move |component| {
                         adapter.set_pressed(&component, false, false, false);
@@ -689,24 +557,16 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                             hit == HTMAXBUTTON as usize,
                             hit == HTCLOSE as usize,
                         );
-                        adapter.set_tray_hover(&component, hit == HTTRAYBUTTON as usize);
+                        adapter.set_tray_hover(&component, hit == HTTRAYBUTTON);
 
                         if let Some(pressed_hit) = pressed
                             && pressed_hit == hit
                         {
                             match hit {
-                                x if x == HTMINBUTTON as usize => {
-                                    adapter.on_minimize_clicked(&component, &frame);
-                                }
-                                x if x == HTMAXBUTTON as usize => {
-                                    adapter.on_maximize_clicked(&component, &frame);
-                                }
-                                x if x == HTCLOSE as usize => {
-                                    adapter.on_close_clicked(&component, &frame);
-                                }
-                                x if x == HTTRAYBUTTON as usize => {
-                                    adapter.on_tray_clicked(&component, &frame);
-                                }
+                                x if x == HTMINBUTTON as usize => adapter.on_minimize_clicked(&component),
+                                x if x == HTMAXBUTTON as usize => adapter.on_maximize_clicked(&component),
+                                x if x == HTCLOSE as usize => adapter.on_close_clicked(&component),
+                                x if x == HTTRAYBUTTON => adapter.on_tray_clicked(&component),
                                 _ => {}
                             }
                         }
@@ -716,12 +576,21 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
                 let is_ctrl_button = hit == HTMINBUTTON as usize
                     || hit == HTMAXBUTTON as usize
                     || hit == HTCLOSE as usize
-                    || hit == HTTRAYBUTTON as usize;
+                    || hit == HTTRAYBUTTON;
                 if is_ctrl_button {
                     LRESULT(0)
                 } else {
                     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
                 }
+            }
+
+            // 客户区按键（WPARAM 是 MK_* 键状态位而非命中码）：只清掉标题栏按钮的按下记录，不触发点击
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &*state_ptr };
+                    *state.pressed_hit.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
             }
 
             // 取消模式
@@ -743,42 +612,5 @@ impl<T: ComponentHandle + 'static> WindowFrame<T> {
 
             _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
         }
-    }
-}
-
-/// 为 Slint 弱引用提供无边框窗口初始化的 Trait
-pub trait TitlebarSetup<T: ComponentHandle + 'static> {
-    /// 使用指定适配器安装无边框支持
-    fn setup_borderless_with_adapter<A: TitlebarAdapter<T> + 'static>(
-        &self,
-        adapter: A,
-    ) -> Result<WindowFrame<T>, slint::PlatformError>;
-
-    /// 使用默认简易适配器安装基础无边框支持（带边缘拉伸与阴影）
-    fn setup_borderless_simple(&self) -> Result<WindowFrame<T>, slint::PlatformError> {
-        self.setup_borderless_with_adapter(SimpleBorderlessAdapter)
-    }
-}
-
-impl<T: ComponentHandle + 'static> TitlebarSetup<T> for slint::Weak<T> {
-    fn setup_borderless_with_adapter<A: TitlebarAdapter<T> + 'static>(
-        &self,
-        adapter: A,
-    ) -> Result<WindowFrame<T>, slint::PlatformError> {
-        let component = self.upgrade().ok_or_else(|| {
-            slint::PlatformError::Other("Failed to upgrade component handle".to_string())
-        })?;
-
-        let frame = WindowFrame::new(&component, Arc::new(adapter));
-
-        self.upgrade_in_event_loop({
-            let frame = frame.clone();
-            move |_| {
-                frame.apply();
-            }
-        })
-        .map_err(|e| slint::PlatformError::Other(format!("Failed to schedule borderless setup: {e}")))?;
-
-        Ok(frame)
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "petitplanet-fps-plus"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "PetitPlanet FPS+ frame-rate unlocker for Petit Planet"
 license = "MIT"
@@ -41,6 +41,7 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_System_LibraryLoader",
 ]
 
 # 模板 borderless.rs 使用 windows crate（与 windows-sys 是两个独立库）

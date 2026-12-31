@@ -27,13 +27,14 @@ pub fn looks_like_cap(v: u32) -> bool {
     (CAP_MIN..=CAP_MAX).contains(&v)
 }
 
-/// 在一段模块镜像中扫描 getter/setter 特征，返回 (匹配处偏移, 目标偏移)。
-/// `chunk_base` 是该段在模块内的起始偏移，用于把 RIP 位移换算成模块内偏移。
-pub fn scan_chunk(buf: &[u8], chunk_base: u64) -> Option<(u64, u64)> {
-    if buf.len() < 23 {
-        return None;
-    }
-    for i in 0..=buf.len() - 23 {
+/// 从块内 `from` 索引起寻找 getter/setter 相邻模式，并校验 setter 的 RIP 相对位移指向同一地址。
+/// `chunk_base` 是块起始相对模块的偏移，返回 (块内偏移, 相对模块基址的目标地址偏移)。
+fn next_match(buf: &[u8], chunk_base: u64, from: usize) -> Option<(usize, u64)> {
+    let len = buf.len();
+    // 模式共 23 字节（i ..= i + 22），最后一个合法起点是 len - 23
+    let last = len.checked_sub(23)?;
+    if from > last { return None; }
+    for i in from..=last {
         if buf[i] != 0x8B || buf[i + 1] != 0x05 || buf[i + 6] != 0xC3 {
             continue;
         }
@@ -43,14 +44,23 @@ pub fn scan_chunk(buf: &[u8], chunk_base: u64) -> Option<(u64, u64)> {
         if buf[i + 16] != 0x89 || buf[i + 17] != 0x0D || buf[i + 22] != 0xC3 {
             continue;
         }
-        let disp = i32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]);
-        let insn = chunk_base + i as u64;
-        let target = (insn + 6).wrapping_add(disp as i64 as u64);
-        return Some((insn, target));
+        let disp = i32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]) as i64;
+        let target = ((chunk_base + i as u64 + 6) as i64).wrapping_add(disp) as u64;
+        let disp2 = i32::from_le_bytes([buf[i + 18], buf[i + 19], buf[i + 20], buf[i + 21]]) as i64;
+        let target2 = ((chunk_base + i as u64 + 22) as i64).wrapping_add(disp2) as u64;
+        if target == target2 {
+            return Some((i, target));
+        }
     }
     None
 }
 
+/// 在块内寻找第一组 getter/setter 模式，返回 (指令偏移, 相对 chunk_base 的目标地址偏移)。
+#[cfg(test)]
+fn scan_chunk(buf: &[u8], chunk_base: u64) -> Option<(u64, u64)> {
+    let (pos, target) = next_match(buf, chunk_base, 0)?;
+    Some((chunk_base + pos as u64, target))
+}
 /// 读取远程模块的 SizeOfImage（PE 头），并做合理性校验。
 ///
 /// 扫描边界直接用镜像自身的大小，不再用固定常量。C 参考实现里 `0x6000000` 的上限是实测
@@ -87,29 +97,88 @@ fn image_size(handle: isize, base: u64) -> Option<u64> {
         }
         let size = u32::from_le_bytes([nt[0x38], nt[0x39], nt[0x3A], nt[0x3B]]) as u64;
         // SizeOfImage 必须页对齐。上下界只是挡 PE 头损坏算出的离谱长度，不是扫描预算。
-        if size < 0x1000 || size > 0x4000_0000 || size % 0x1000 != 0 {
+        if !(0x1000..=0x4000_0000).contains(&size) || !size.is_multiple_of(0x1000) {
             return None;
         }
         Some(size)
     }
 }
 
-/// 定位帧率变量绝对地址。先试已知 RVA，失败则按镜像范围做特征码扫描。
+/// 校验一段代码字节中是否存在 RIP 相对寻址指令（getter/setter 的 mov 指令）引用 `target_va`。
+/// 用来防止已知 RVA 在版本更新后指向无关全局整数：不仅数值像帧率，还必须确实有代码指令读写它。
+fn has_ref_to_address(buf: &[u8], chunk_base_va: u64, target_va: u64) -> bool {
+    if buf.len() < 6 {
+        return false;
+    }
+    for i in 0..=buf.len() - 6 {
+        let is_rip_mov = matches!(
+            (buf[i], buf[i + 1]),
+            (0x8B, 0x05) | (0x8B, 0x0D) | (0x8B, 0x15) | // mov eax/ecx/edx, [rip+disp]
+            (0x89, 0x05) | (0x89, 0x0D) | (0x89, 0x15) // mov [rip+disp], eax/ecx/edx
+        );
+        if !is_rip_mov {
+            continue;
+        }
+        let disp = i32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]) as i64;
+        let insn_end_va = chunk_base_va + i as u64 + 6;
+        let target = (insn_end_va as i64).wrapping_add(disp) as u64;
+        if target == target_va {
+            return true;
+        }
+    }
+    false
+}
+
+/// 验证已知 RVA 是否被代码中的 getter/setter mov 指令引用（同一模块基址校验通过后缓存，避免每次 attach 重扫）。
+#[cfg(target_os = "windows")]
+fn verify_known_rva(handle: isize, base: u64, size: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static VERIFIED_TARGET: AtomicU64 = AtomicU64::new(0);
+    let target_va = base + KNOWN_RVA;
+    if VERIFIED_TARGET.load(Ordering::Relaxed) == target_va {
+        return true;
+    }
+
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while off < size {
+        let want = ((size - off).min(buf.len() as u64)) as usize;
+        let mut got = 0usize;
+        let ok = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                handle as _,
+                (base + off) as *const _,
+                buf.as_mut_ptr() as *mut _,
+                want,
+                &mut got,
+            )
+        };
+        if ok != 0 && got >= 6 && has_ref_to_address(&buf[..got], base + off, target_va) {
+            VERIFIED_TARGET.store(target_va, Ordering::Relaxed);
+            return true;
+        }
+        // 块间重叠 31 字节，防止跨块漏掉 RIP 指令；块不可读时也步进继续下一块
+        off += (1 << 20) - 31;
+    }
+    false
+}
+
+/// 定位帧率变量绝对地址。先试已知偏移（需通过指令引用交叉校验），失败则按镜像范围做特征码扫描。
 #[cfg(target_os = "windows")]
 pub fn locate(handle: isize, base: u64) -> Option<(u64, Method)> {
-    // 1) 已知偏移
-    if let Some(v) = read_u32(handle, base + KNOWN_RVA) {
-        if looks_like_cap(v) {
-            return Some((base + KNOWN_RVA, Method::Known));
-        }
+    // 1) 已知偏移 + 代码指令引用交叉校验
+    if let Some(v) = read_u32(handle, base + KNOWN_RVA)
+        && looks_like_cap(v)
+        && let Some(size) = image_size(handle, base)
+        && verify_known_rva(handle, base, size)
+    {
+        return Some((base + KNOWN_RVA, Method::Known));
     }
 
     // 2) 特征码扫描（1MB 分块，块间重叠 31 字节防止跨块漏配）
     //    边界 = 模块自身的 SizeOfImage。读不到 PE 头就放弃扫描：连镜像多大都不知道，
     //    盲扫一段凑出来的长度只会读到相邻模块里去。
-    let Some(size) = image_size(handle, base) else {
-        return None;
-    };
+    let size = image_size(handle, base)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut off = 0u64;
     while off < size {
@@ -125,14 +194,20 @@ pub fn locate(handle: isize, base: u64) -> Option<(u64, Method)> {
             )
         };
         if ok == 0 || got < 32 {
-            break;
+            // 遇到局部不可读页跳过该块继续扫后续段，不因单个坏块放弃整个模块
+            off += (1 << 20) - 31;
+            continue;
         }
-        if let Some((_, target)) = scan_chunk(&buf[..got], off) {
-            if let Some(v) = read_u32(handle, base + target) {
-                if looks_like_cap(v) {
-                    return Some((base + target, Method::Signature));
-                }
+        // 若首个模式候选处的值不合法（假匹配），继续向后扫同一分块，不放弃整块
+        let slice = &buf[..got];
+        let mut from = 0usize;
+        while let Some((pos, target)) = next_match(slice, off, from) {
+            if let Some(v) = read_u32(handle, base + target)
+                && looks_like_cap(v)
+            {
+                return Some((base + target, Method::Signature));
             }
+            from = pos + 1;
         }
         if got < buf.len() {
             break;
@@ -153,7 +228,7 @@ mod tests {
         v.extend_from_slice(&[0xCC; 9]);
         v.push(0x89);
         v.push(0x0D);
-        v.extend_from_slice(&disp.to_le_bytes());
+        v.extend_from_slice(&disp.wrapping_sub(16).to_le_bytes()); // setter 晚 16 字节，同一地址需 disp-16
         v.push(0xC3);
         v
     }
@@ -166,6 +241,28 @@ mod tests {
         assert!(looks_like_cap(60));
         assert!(looks_like_cap(1000));
         assert!(!looks_like_cap(1001));
+    }
+
+    #[test]
+    fn rip_ref_check_accepts_real_getter_and_setter() {
+        // 模拟代码段基址 0x10000，在第 64 字节放 mov eax, [rip+disp] 指向目标 0x20000
+        let base = 0x10000u64;
+        let target = 0x20000u64;
+        let mut code = vec![0x90u8; 128];
+        let insn_va = base + 64;
+        let disp = (target as i64 - (insn_va + 6) as i64) as i32;
+        code[64..70].copy_from_slice(&[0x8B, 0x05, disp.to_le_bytes()[0], disp.to_le_bytes()[1], disp.to_le_bytes()[2], disp.to_le_bytes()[3]]);
+        assert!(has_ref_to_address(&code, base, target));
+
+        // setter mov [rip+disp], ecx（指令位置不同，按自身 RIP 重新计算 disp）
+        code.fill(0x90);
+        let disp2 = (target as i64 - (base + 32 + 6) as i64) as i32;
+        code[32..38].copy_from_slice(&[0x89, 0x0D, disp2.to_le_bytes()[0], disp2.to_le_bytes()[1], disp2.to_le_bytes()[2], disp2.to_le_bytes()[3]]);
+        assert!(has_ref_to_address(&code, base, target));
+
+        // 不指向目标地址 / 缓冲区过短：均不命中且不 panic
+        assert!(!has_ref_to_address(&code, base, target + 4));
+        assert!(!has_ref_to_address(&code[..3], base, target));
     }
 
     #[test]
@@ -185,6 +282,13 @@ mod tests {
         pat[8] = 0x90; // 破坏一个 CC
         buf[10..10 + 23].copy_from_slice(&pat);
         assert!(scan_chunk(&buf, 0).is_none());
+    }
+
+    #[test]
+    fn rejects_setter_pointing_to_different_address() {
+        let mut pat = build_pattern(0x1234);
+        pat[18..22].copy_from_slice(&(0x1234i32 - 8).to_le_bytes());
+        assert!(scan_chunk(&pat, 0x1000).is_none());
     }
 
     #[test]

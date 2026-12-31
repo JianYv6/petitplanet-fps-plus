@@ -8,6 +8,8 @@ pub mod writer;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub state: State,
+    /// 用户开启解锁的意图状态（护栏暂停/断线重连期间仍为 true，区别于 State::Running）
+    pub running: bool,
     pub pid: u32,
     pub method: Method,
     pub mem_value: u32,
@@ -34,6 +36,7 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             state: State::Waiting,
+            running: false,
             pid: 0,
             method: Method::None,
             mem_value: 0,

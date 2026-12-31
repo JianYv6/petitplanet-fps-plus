@@ -81,23 +81,29 @@ fn save_to_path(path: &Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // 先写同目录临时文件再 rename 原子替换，防止写入中途崩溃/断电留下半截损坏的 ini
+    let tmp = path.with_extension("ini.tmp");
+    if std::fs::write(&tmp, serialize(cfg)).and_then(|_| std::fs::rename(&tmp, path)).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
     std::fs::write(path, serialize(cfg))
 }
 
 fn load_with_legacy(primary: Option<&Path>, legacy: Option<&Path>) -> Config {
-    if let Some(path) = primary {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            return parse(&text);
-        }
+    if let Some(path) = primary
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        return parse(&text);
     }
-    if let Some(legacy_path) = legacy {
-        if let Ok(text) = std::fs::read_to_string(legacy_path) {
-            let cfg = parse(&text);
-            if let Some(path) = primary {
-                let _ = save_to_path(path, &cfg);
-            }
-            return cfg;
+    if let Some(legacy_path) = legacy
+        && let Ok(text) = std::fs::read_to_string(legacy_path)
+    {
+        let cfg = parse(&text);
+        if let Some(path) = primary {
+            let _ = save_to_path(path, &cfg);
         }
+        return cfg;
     }
     Config::default()
 }
@@ -116,11 +122,6 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
         ));
     };
     save_to_path(&path, cfg)
-}
-
-/// 关闭事件日志落盘：保留函数签名以兼容原有调用点，不生成任何 .log 文件。
-pub fn log_event(msg: impl std::fmt::Display) {
-    let _ = msg;
 }
 
 pub fn parse(text: &str) -> Config {
@@ -183,7 +184,7 @@ target_fps={}\r\n",
         cfg.auto_minimize,
         cfg.minimize_on_launch,
         cfg.auto_exit,
-        target
+        target,
     )
 }
 
@@ -245,6 +246,13 @@ unknown_key = foo
         assert!(cfg.auto_exit);
         assert_eq!(cfg.target_fps, FPS_MAX);
         assert_eq!(cfg.game_path, "");
+    }
+
+    #[test]
+    fn legacy_window_opacity_is_ignored() {
+        // 旧版 config.ini 残留的 window_opacity 必须被忽略，窗口始终完全不透明
+        let cfg = parse("window_opacity = 25\n");
+        assert!(!serialize(&cfg).contains("window_opacity"));
     }
 
     #[test]

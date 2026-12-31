@@ -18,8 +18,8 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..end])
 }
 
-/// 找到加载了 UnityPlayer.dll 的游戏进程 PID。
-pub fn find_game_pid() -> Option<u32> {
+/// 枚举进程快照，回调收到 `(pid, exe 文件名)`；回调返回 `Some(v)` 时提前结束并原样返回 `v`。
+fn with_process_snapshot<R>(mut f: impl FnMut(u32, &str) -> Option<R>) -> Option<R> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -30,10 +30,9 @@ pub fn find_game_pid() -> Option<u32> {
         let mut found = None;
         if Process32FirstW(snap, &mut pe) != 0 {
             loop {
-                if wide_to_string(&pe.szExeFile).eq_ignore_ascii_case(GAME_EXE)
-                    && module_base(pe.th32ProcessID, ENGINE_DLL).is_some()
-                {
-                    found = Some(pe.th32ProcessID);
+                let name = wide_to_string(&pe.szExeFile);
+                if let Some(v) = f(pe.th32ProcessID, &name) {
+                    found = Some(v);
                     break;
                 }
                 if Process32NextW(snap, &mut pe) == 0 {
@@ -44,6 +43,13 @@ pub fn find_game_pid() -> Option<u32> {
         CloseHandle(snap);
         found
     }
+}
+
+/// 找到加载了 UnityPlayer.dll 的游戏进程 PID。
+pub fn find_game_pid() -> Option<u32> {
+    with_process_snapshot(|pid, name| {
+        (name.eq_ignore_ascii_case(GAME_EXE) && module_base(pid, ENGINE_DLL).is_some()).then_some(pid)
+    })
 }
 
 /// 指定进程中某模块的加载基址。
@@ -132,28 +138,7 @@ pub enum LaunchOutcome {
 
 /// 检查是否存在 `PetitPlanet.exe` 进程（无论 `UnityPlayer.dll` 是否已加载）。
 pub fn is_game_exe_running() -> bool {
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut running = false;
-        if Process32FirstW(snap, &mut pe) != 0 {
-            loop {
-                if wide_to_string(&pe.szExeFile).eq_ignore_ascii_case(GAME_EXE) {
-                    running = true;
-                    break;
-                }
-                if Process32NextW(snap, &mut pe) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-        running
-    }
+    with_process_snapshot(|_, name| name.eq_ignore_ascii_case(GAME_EXE).then_some(())).is_some()
 }
 
 /// 启动目标游戏可执行文件。
@@ -242,41 +227,27 @@ pub fn detect_game_path() -> Option<String> {
     detect_from_common_dirs()
 }
 
-fn detect_from_running_process() -> Option<String> {
+fn process_image_path(pid: u32) -> Option<String> {
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
             return None;
         }
-        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = None;
-        if Process32FirstW(snap, &mut pe) != 0 {
-            loop {
-                if wide_to_string(&pe.szExeFile).eq_ignore_ascii_case(GAME_EXE) {
-                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.th32ProcessID);
-                    if !h.is_null() {
-                        let mut buf = vec![0u16; 1024];
-                        let mut len = buf.len() as u32;
-                        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
-                        CloseHandle(h);
-                        if ok != 0 && len > 0 {
-                            let path = String::from_utf16_lossy(&buf[..len as usize]);
-                            if std::path::Path::new(&path).is_file() {
-                                found = Some(path);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if Process32NextW(snap, &mut pe) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-        found
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        (ok != 0 && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+fn detect_from_running_process() -> Option<String> {
+    with_process_snapshot(|pid, name| {
+        if !name.eq_ignore_ascii_case(GAME_EXE) {
+            return None;
+        }
+        process_image_path(pid).filter(|p| std::path::Path::new(p).is_file())
+    })
 }
 
 fn reg_to_wide(s: &str) -> Vec<u16> {
@@ -323,7 +294,68 @@ unsafe fn read_reg_string(
     if status != 0 {
         return None;
     }
-    Some(wide_to_string(&buf))
+    let text = wide_to_string(&buf);
+    Some(if kind == REG_EXPAND_SZ {
+        expand_env_vars(&text)
+    } else {
+        text
+    })
+}
+
+/// 展开 `REG_EXPAND_SZ` 里的 `%VAR%`；环境变量名在 Windows 上大小写不敏感，找不到的占位符原样保留。
+fn expand_env_vars(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('%') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('%') {
+            Some(close) if close > 0 => {
+                let name = &after[..close];
+                match std::env::var(name) {
+                    Ok(val) => {
+                        out.push_str(&val);
+                        rest = &after[close + 1..];
+                    }
+                    Err(_) => {
+                        out.push('%');
+                        rest = after;
+                    }
+                }
+            }
+            Some(close) => {
+                out.push_str("%%");
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_env_vars;
+
+    #[test]
+    fn expand_env_vars_handles_known_unknown_and_unterminated() {
+        let root = std::env::var("SystemRoot").expect("SystemRoot 应存在");
+        assert_eq!(
+            expand_env_vars(r"%SystemRoot%\PetitPlanet.exe"),
+            format!(r"{root}\PetitPlanet.exe")
+        );
+        assert_eq!(expand_env_vars("%PPFPS_NOT_SET%\\x"), "%PPFPS_NOT_SET%\\x");
+        assert_eq!(expand_env_vars("100%"), "100%");
+        assert_eq!(expand_env_vars("a%%b"), "a%%b");
+        assert_eq!(expand_env_vars("plain"), "plain");
+    }
 }
 
 fn candidate_from_value(raw: &str) -> Option<String> {
