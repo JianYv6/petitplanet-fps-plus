@@ -19,6 +19,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
@@ -76,39 +77,82 @@ pub struct Background {
     pub noise_time: f32,
 }
 
+/// 单团光幕预算后的紧凑参数：把半径倒数、光心像素坐标、预乘 alpha 的 RGB 与 sa 预先算好，
+/// 避免在数十万像素的内层循环里重复计算浮点除法与 alpha 乘法。
+#[derive(Clone, Copy)]
+struct PreparedGlow {
+    gx: f32,
+    gy: f32,
+    inv_rad: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    sa: f32,
+}
+
+/// 一帧内不变量的预算快照（纯 `Copy`，约 140 字节），供背景贴图与背景场网格共享同一套逐像素公式。
+#[derive(Clone, Copy)]
+struct PreparedBg {
+    glows: [PreparedGlow; 4],
+    dark: bool,
+    drift: f32,
+}
+
 impl Background {
     pub fn new(dark: bool) -> Self {
         Self { dark, glows: [GlowParam::default(); 4], noise_time: 0.0 }
+    }
+
+    fn prepare(&self) -> PreparedBg {
+        let drift = (self.noise_time * NOISE_DRIFT_SPEED).rem_euclid(256.0);
+        let glows = self.glows.map(|g| {
+            let sa = g.alpha.clamp(0.0, 1.0);
+            let rad = GLOW_BASE_SIZE * g.scale;
+            PreparedGlow {
+                gx: g.cx * DESIGN_W,
+                gy: g.cy * DESIGN_H,
+                inv_rad: 1.0 / rad,
+                r: g.rgb.0 * (1.0 / 255.0) * sa,
+                g: g.rgb.1 * (1.0 / 255.0) * sa,
+                b: g.rgb.2 * (1.0 / 255.0) * sa,
+                sa,
+            }
+        });
+        PreparedBg { glows, dark: self.dark, drift }
     }
 
     /// 单像素不透明背景直通色（0..255）。移植自小米 HyperOS OS3 流光 RuntimeShader（miuix `OS3_BG_FRAG`）：
     /// 1) 四团半径≈1 倍屏宽的光幕按 smoothstep 顺序 mix，再除以合成 alpha 归一化——颜色直接互混，不留白缝；
     /// 2) 低频 Perlin 噪声生成斜向漂移的丝绸柔雾：在局部降低饱和度并向明度收缩 + 提亮（代数恒等替换 rgb2hsv/hsv2rgb）。
     pub fn color_rgb(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        self.prepare().color_at(x, y)
+    }
+}
+
+impl PreparedBg {
+    /// 单像素公式（无分支 clamp 形式，标量/向量化器均友好）。`color_x4` 与 `BgField` 共用同一公式保证里外一致。
+    #[inline(always)]
+    fn color_at(&self, x: f32, y: f32) -> (f32, f32, f32) {
         let mut pr = 0.0f32;
         let mut pg = 0.0f32;
         let mut pb = 0.0f32;
         let mut pa = 0.0f32;
         for g in &self.glows {
-            let rad = GLOW_BASE_SIZE * g.scale;
-            let dx = x - g.cx * DESIGN_W;
-            let dy = y - g.cy * DESIGN_H;
+            let dx = x - g.gx;
+            let dy = y - g.gy;
             let d = (dx * dx + dy * dy).sqrt();
-            let t = (1.0 - d / rad).clamp(0.0, 1.0);
+            let t = (1.0 - d * g.inv_rad).clamp(0.0, 1.0);
             let pct = t * t * (3.0 - 2.0 * t);
-            let sa = g.alpha.clamp(0.0, 1.0);
-            pr += (g.rgb.0 * (1.0 / 255.0) * sa - pr) * pct;
-            pg += (g.rgb.1 * (1.0 / 255.0) * sa - pg) * pct;
-            pb += (g.rgb.2 * (1.0 / 255.0) * sa - pb) * pct;
-            pa += (sa - pa) * pct;
+            pr += (g.r - pr) * pct;
+            pg += (g.g - pg) * pct;
+            pb += (g.b - pb) * pct;
+            pa += (g.sa - pa) * pct;
         }
         let inv_a = if pa > 1e-4 { 1.0 / pa } else { 1.0 };
         let (mut cr, mut cg, mut cb) = (pr * inv_a, pg * inv_a, pb * inv_a);
 
-        // 丝绸雾（uNoiseScale=1.5，等比例像素尺度保证横窗不变形；周期 256 格无缝取模）
-        let drift = (self.noise_time * NOISE_DRIFT_SPEED).rem_euclid(256.0);
-        let nx = (x / DESIGN_W) * NOISE_SCALE - drift;
-        let ny = (y / DESIGN_W) * NOISE_SCALE - drift;
+        let nx = (x / DESIGN_W) * NOISE_SCALE - self.drift;
+        let ny = (y / DESIGN_W) * NOISE_SCALE - self.drift;
         let nv = perlin_noise(nx, ny).clamp(0.0, 1.0);
         let opposite = nv * nv * (3.0 - 2.0 * nv);
         let sat_off = if self.dark { 0.17 } else { 0.2 };
@@ -121,23 +165,48 @@ impl Background {
         cb = (cb + (v - cb) * k + l).clamp(0.0, 1.0);
         (cr * 255.0, cg * 255.0, cb * 255.0)
     }
+
+    /// 4 像素一组同构计算：显式展开 4 个独立像素通道，便于 `-Oz` 下的 SLP 指令级并行打包。
+    #[inline]
+    fn color_x4(&self, x: [f32; 4], y: f32) -> [(f32, f32, f32); 4] {
+        [
+            self.color_at(x[0], y),
+            self.color_at(x[1], y),
+            self.color_at(x[2], y),
+            self.color_at(x[3], y),
+        ]
+    }
 }
 
 const NOISE_SCALE: f32 = 1.5;
 const NOISE_DRIFT_SPEED: f32 = 0.45;
 
-#[inline]
-fn pnoise_hash(ix: i64, iy: i64) -> f32 {
-    // 256 格空间周期整数哈希：配合 drift.rem_euclid(256.0) 严格周期循环，永不跳变
-    let x = (ix.rem_euclid(256)) as u32;
-    let y = (iy.rem_euclid(256)) as u32;
-    let mut n = x.wrapping_mul(0x8DA6_B343) ^ y.wrapping_mul(0xD816_3841);
-    n = (n ^ (n >> 15)).wrapping_mul(0x85EB_CA6B);
-    n ^= n >> 13;
-    (n & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
+/// 周期 256×256 格的 Perlin 哈希查找表（65,536 项 = 256KB f32，进程内只初始化一次）。
+/// 原哈希值域完全固定，查表结果与逐像素整数哈希逐位一致，省去每像素 4 次乘法雪崩哈希。
+static PNOISE_LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+
+fn pnoise_lut() -> &'static [f32; 65536] {
+    PNOISE_LUT.get_or_init(|| {
+        let mut lut = Box::new([0.0f32; 65536]);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let mut n = x.wrapping_mul(0x8DA6_B343) ^ y.wrapping_mul(0xD816_3841);
+                n = (n ^ (n >> 15)).wrapping_mul(0x85EB_CA6B);
+                n ^= n >> 13;
+                lut[y as usize * 256 + x as usize] = (n & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0);
+            }
+        }
+        lut
+    })
 }
 
-#[inline]
+#[inline(always)]
+fn pnoise_hash(ix: i64, iy: i64) -> f32 {
+    // 周期 256：对任意正负整数 `(ix & 255)` 恒等于 `ix.rem_euclid(256)`
+    pnoise_lut()[(((iy & 255) << 8) | (ix & 255)) as usize]
+}
+
+#[inline(always)]
 fn perlin_noise(x: f32, y: f32) -> f32 {
     let ix = x.floor() as i64;
     let iy = y.floor() as i64;
@@ -175,11 +244,12 @@ pub fn dither_u8(v: f32, u: f32) -> u8 {
 struct BgNoiseCache {
     w: usize,
     h: usize,
-    noise: Vec<f32>,
+    noise: Arc<Vec<f32>>,
+    xs: Arc<Vec<f32>>,
 }
 
 thread_local! {
-    /// 静态空间噪声缓存：只与像素坐标 `(i, j)` 有关、不随帧变化，按分辨率预计算一次，避免 30fps 每帧逐像素重算百万次哈希
+    /// 静态空间噪声缓存：只与像素坐标 `(i, j)` 有关、不随帧变化，按分辨率预计算一次（Arc 共享给常驻工作线程零拷贝）
     static BG_NOISE_CACHE: RefCell<Option<BgNoiseCache>> = const { RefCell::new(None) };
 }
 
@@ -190,55 +260,68 @@ pub fn clear_tile_caches() {
     GEOM_CACHE.with(|c| c.borrow_mut().clear());
 }
 
-/// 整张不透明窗口背景贴图：由 `Background::color_rgb` 合成，与玻璃折射背景场严格同源。
+/// 将背景行区间 `[js, je)` 渲染进 `dst`（长度恰为 `(je - js) * w * 4`），4 像素一组无分支展开。
+fn render_bg_rows(pre: &PreparedBg, w: usize, h: usize, range: std::ops::Range<usize>, dst: &mut [u8], xs: &[f32], noise: &[f32]) {
+    debug_assert_eq!(dst.len(), (range.end - range.start) * w * 4);
+    let inv_h = DESIGN_H / h as f32;
+    for (local_j, row) in dst.chunks_exact_mut(w * 4).enumerate() {
+        let j = range.start + local_j;
+        let y = (j as f32 + 0.5) * inv_h;
+        let n_row = &noise[j * w..(j + 1) * w];
+        let mut i = 0;
+        while i + 4 <= w {
+            let cols = pre.color_x4([xs[i], xs[i + 1], xs[i + 2], xs[i + 3]], y);
+            for k in 0..4 {
+                let up = n_row[i + k];
+                let o = (i + k) * 4;
+                row[o] = dither_u8(cols[k].0, up);
+                row[o + 1] = dither_u8(cols[k].1, up);
+                row[o + 2] = dither_u8(cols[k].2, up);
+                row[o + 3] = 255;
+            }
+            i += 4;
+        }
+        while i < w {
+            let (r, g, b) = pre.color_at(xs[i], y);
+            let up = n_row[i];
+            let o = i * 4;
+            row[o] = dither_u8(r, up);
+            row[o + 1] = dither_u8(g, up);
+            row[o + 2] = dither_u8(b, up);
+            row[o + 3] = 255;
+            i += 1;
+        }
+    }
+}
+
+/// 整张不透明窗口背景贴图：由 `Background::color_rgb` 同源公式合成，常驻池 4 路并行渲染。
 /// 同一亮度型无偏抖动同时作用于 RGB 三通道，避免平滑渐变出现等高线色带且不引入彩色噪点。
 pub fn render_background_tile(bg: &Background, w_px: usize, h_px: usize) -> Image {
     let w = w_px.max(1);
     let h = h_px.max(1);
 
     BG_NOISE_CACHE.with(|cell| {
-        let mut cache_borrow = cell.borrow_mut();
-        if cache_borrow.as_ref().map(|c| (c.w, c.h)) != Some((w, h)) {
-            let n = w * h;
-            let mut noise = Vec::with_capacity(n);
-            for j in 0..h {
-                for i in 0..w {
-                    noise.push(hash_u01(i, j, 0xB22B_0002));
+        let (noise, xs) = {
+            let mut cache_borrow = cell.borrow_mut();
+            if cache_borrow.as_ref().map(|c| (c.w, c.h)) != Some((w, h)) {
+                let mut noise = Vec::with_capacity(w * h);
+                for j in 0..h {
+                    for i in 0..w {
+                        noise.push(hash_u01(i, j, 0xB22B_0002));
+                    }
                 }
+                let inv_w = DESIGN_W / w as f32;
+                let xs: Vec<f32> = (0..w).map(|i| (i as f32 + 0.5) * inv_w).collect();
+                *cache_borrow = Some(BgNoiseCache { w, h, noise: Arc::new(noise), xs: Arc::new(xs) });
             }
-            *cache_borrow = Some(BgNoiseCache { w, h, noise });
-        }
-        let noise: &[f32] = &cache_borrow.as_ref().expect("noise cache just initialized").noise;
-
+            let c = cache_borrow.as_ref().expect("noise cache just initialized");
+            (Arc::clone(&c.noise), Arc::clone(&c.xs))
+        };
+        let pre = Arc::new(bg.prepare());
         let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, h as u32);
         let pixels = buf.make_mut_bytes();
-
-        let inv_w = DESIGN_W / w as f32;
-        let inv_h = DESIGN_H / h as f32;
-        let xs: Vec<f32> = (0..w).map(|i| (i as f32 + 0.5) * inv_w).collect();
-
-        let band_rows = h.div_ceil(4).max(1);
-        std::thread::scope(|scope| {
-            for (band_idx, chunk) in pixels.chunks_mut(band_rows * w * 4).enumerate() {
-                let j_start = band_idx * band_rows;
-                let xs = &xs;
-                scope.spawn(move || {
-                    for (local_j, row) in chunk.chunks_exact_mut(w * 4).enumerate() {
-                        let j = j_start + local_j;
-                        let y = (j as f32 + 0.5) * inv_h;
-                        let n_row = &noise[j * w..(j + 1) * w];
-                        for (i, &x) in xs.iter().enumerate() {
-                            let (r, g, b) = bg.color_rgb(x, y);
-                            let up = n_row[i];
-                            let o = i * 4;
-                            row[o] = dither_u8(r, up);
-                            row[o + 1] = dither_u8(g, up);
-                            row[o + 2] = dither_u8(b, up);
-                            row[o + 3] = 255;
-                        }
-                    }
-                });
-            }
+        crate::par_pool::parallel_bands(h, w * 4, pixels, move |js, je, dst| {
+            render_bg_rows(&pre, w, h, js..je, dst, &xs, &noise);
         });
         Image::from_rgba8(buf)
     })
@@ -331,6 +414,7 @@ impl Spec {
 const FIELD_STEP: f32 = 4.0;
 const FIELD_PAD: f32 = 64.0;
 
+#[derive(Clone)]
 struct BgField {
     x0: f32,
     y0: f32,
@@ -624,6 +708,7 @@ pub struct Hover {
 }
 
 /// 背景场上下文（含深浅色），每次背景更新构建一次，供全部 tile 共享采样
+#[derive(Clone)]
 pub struct SceneField {
     dark: bool,
     field: BgField,
@@ -961,4 +1046,68 @@ pub fn render_static(ctx: &SceneField) -> StaticTiles {
 
 fn tile_image(ctx: &SceneField, spec: &Spec, hover: Hover) -> Image {
     Image::from_rgba8(render_ctx_tile(ctx, spec, hover))
+}
+
+#[cfg(test)]
+mod pool_perf_tests {
+    use super::*;
+
+    fn legacy_pnoise_hash(ix: i64, iy: i64) -> f32 {
+        let x = (ix.rem_euclid(256)) as u32;
+        let y = (iy.rem_euclid(256)) as u32;
+        let mut n = x.wrapping_mul(0x8DA6_B343) ^ y.wrapping_mul(0xD816_3841);
+        n = (n ^ (n >> 15)).wrapping_mul(0x85EB_CA6B);
+        n ^= n >> 13;
+        (n & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
+    }
+
+    #[test]
+    fn pnoise_lut_is_bit_exact_with_legacy_hash() {
+        for &y in &[-999i64, -257, -256, -1, 0, 1, 255, 256, 257, 65537] {
+            for &x in &[-999i64, -257, -256, -1, 0, 1, 255, 256, 257, 65537] {
+                assert_eq!(pnoise_hash(x, y).to_bits(), legacy_pnoise_hash(x, y).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn pooled_background_rows_match_color_rgb_formula() {
+        for &dark in &[false, true] {
+            let bg = Background {
+                dark,
+                glows: [
+                    GlowParam { cx: 0.18, cy: 0.25, scale: 0.85, alpha: 0.72, rgb: (255.0, 146.0, 188.0) },
+                    GlowParam { cx: 0.82, cy: 0.30, scale: 0.92, alpha: 0.65, rgb: (130.0, 170.0, 255.0) },
+                    GlowParam { cx: 0.50, cy: 0.85, scale: 0.80, alpha: 0.60, rgb: (255.0, 196.0, 150.0) },
+                    GlowParam { cx: 0.30, cy: 0.60, scale: 0.70, alpha: 0.50, rgb: (176.0, 150.0, 255.0) },
+                ],
+                noise_time: 3.75,
+            };
+            let (w, h) = (123usize, 79usize);
+            let noise: Arc<Vec<f32>> = Arc::new((0..w * h).map(|k| hash_u01(k % w, k / w, 0xB22B_0002)).collect());
+            let xs: Arc<Vec<f32>> = Arc::new((0..w).map(|i| (i as f32 + 0.5) * (DESIGN_W / w as f32)).collect());
+            let pre = Arc::new(bg.prepare());
+            let mut buf = vec![0u8; w * h * 4];
+            let noise_c = Arc::clone(&noise);
+            let xs_c = Arc::clone(&xs);
+            crate::par_pool::parallel_bands(h, w * 4, &mut buf, move |js, je, dst| {
+                render_bg_rows(&pre, w, h, js..je, dst, &xs_c, &noise_c);
+            });
+            let mut max_diff = 0i32;
+            for j in 0..h {
+                let y = (j as f32 + 0.5) * (DESIGN_H / h as f32);
+                for i in 0..w {
+                    let x = (i as f32 + 0.5) * (DESIGN_W / w as f32);
+                    let (r, g, b) = bg.color_rgb(x, y);
+                    let up = noise[j * w + i];
+                    let exp = [dither_u8(r, up), dither_u8(g, up), dither_u8(b, up), 255u8];
+                    for c in 0..4 {
+                        let d = (buf[(j * w + i) * 4 + c] as i32 - exp[c] as i32).abs();
+                        max_diff = max_diff.max(d);
+                    }
+                }
+            }
+            assert!(max_diff <= 1, "dark={dark} max pixel byte diff {max_diff} > 1");
+        }
+    }
 }

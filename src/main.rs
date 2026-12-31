@@ -4,6 +4,7 @@ mod config;
 mod engine;
 mod glass;
 mod lens_glass;
+mod par_pool;
 #[cfg(target_os = "windows")]
 mod platform;
 mod sys_info;

@@ -392,11 +392,41 @@ fn render_lens_rows<F: Fn(f32, f32) -> (f32, f32, f32) + Sync>(
     }
 }
 
-/// 4 线程水平分带并行渲染（各像素独立计算，结果与单线程逐字节一致）。
+/// 玻璃贴图分带任务的参数快照：采样网格用 `Arc` 只读共享，其余参数均为 `Copy`，供常驻池安全跨线程调用。
+#[derive(Clone)]
+struct LensBandJob {
+    ctx: std::sync::Arc<SceneField>,
+    dark: bool,
+    tw_px: usize,
+    th_px: usize,
+    px_scale: f32,
+    cx_tile: f32,
+    cy_tile: f32,
+    gx_center: f32,
+    gy_center: f32,
+    cur_w: f32,
+    cur_h: f32,
+    style: LensStyle,
+    m: LensMotion,
+    shadow_alpha: f32,
+}
+
+impl LensBandJob {
+    fn run(&self, js: usize, je: usize, dst: &mut [u8]) {
+        let sample = |x: f32, y: f32| glass::sample_scene_bg(&self.ctx, x, y);
+        render_lens_rows(
+            &sample, self.dark, self.tw_px, self.th_px, self.px_scale, self.cx_tile, self.cy_tile,
+            self.gx_center, self.gy_center, self.cur_w, self.cur_h, &self.style, &self.m,
+            self.shadow_alpha, js, je, dst,
+        );
+    }
+}
+
+/// 常驻池水平分带并行渲染（固定复用 3 个后台 worker + 当前线程，不再每次新建临时 OS 线程）。
 /// `tw, th` 为逻辑画布尺寸；`px_scale` 为设备像素倍率，输出缓冲按 `round(tw*scale) × round(th*scale)` 光栅化。
 #[allow(clippy::too_many_arguments)]
-fn render_lens_buffer<F: Fn(f32, f32) -> (f32, f32, f32) + Sync>(
-    sample: F,
+fn render_lens_buffer(
+    ctx: &SceneField,
     dark: bool,
     tw: usize,
     th: usize,
@@ -414,19 +444,25 @@ fn render_lens_buffer<F: Fn(f32, f32) -> (f32, f32, f32) + Sync>(
     let s = px_scale.max(0.01);
     let tw_px = (((tw as f32) * s).round() as usize).max(1);
     let th_px = (((th as f32) * s).round() as usize).max(1);
+    let job = LensBandJob {
+        ctx: std::sync::Arc::new(ctx.clone()),
+        dark,
+        tw_px,
+        th_px,
+        px_scale: s,
+        cx_tile,
+        cy_tile,
+        gx_center,
+        gy_center,
+        cur_w,
+        cur_h,
+        style: *style,
+        m: *m,
+        shadow_alpha,
+    };
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(tw_px as u32, th_px as u32);
-    let pixels = buf.make_mut_bytes();
-    let n_threads = 4.min(th_px).max(1);
-    let band = th_px.div_ceil(n_threads);
-    std::thread::scope(|scope| {
-        for (t, chunk) in pixels.chunks_mut(band * tw_px * 4).enumerate() {
-            let js = t * band;
-            let je = js + band;
-            let s_ref = &sample;
-            scope.spawn(move || {
-                render_lens_rows(s_ref, dark, tw_px, th_px, s, cx_tile, cy_tile, gx_center, gy_center, cur_w, cur_h, style, m, shadow_alpha, js, je, chunk);
-            });
-        }
+    crate::par_pool::parallel_bands(th_px, tw_px * 4, buf.make_mut_bytes(), move |js, je, dst| {
+        job.run(js, je, dst);
     });
     buf
 }
@@ -440,7 +476,7 @@ pub fn render_progress_track(ctx: &SceneField, dark: bool, rect: glass::Rect, px
     let tw = (rect.w + 2.0 * m).round() as usize;
     let th = (rect.h + 2.0 * m).round() as usize;
     Image::from_rgba8(render_lens_buffer(
-        |x, y| glass::sample_scene_bg(ctx, x, y),
+        ctx,
         dark,
         tw,
         th,
@@ -475,7 +511,7 @@ pub fn render_card(ctx: &SceneField, dark: bool, rect: Rect, style: LensStyle, m
         ..Default::default()
     };
     Image::from_rgba8(render_lens_buffer(
-        |x, y| glass::sample_scene_bg(ctx, x, y),
+        ctx,
         dark,
         tw, th,
         px_scale,
@@ -534,7 +570,7 @@ pub fn render_dock_thumb(
         flow_t,
     };
     Image::from_rgba8(render_lens_buffer(
-        |x, y| glass::sample_scene_bg(ctx, x, y),
+        ctx,
         dark,
         tw, th,
         px_scale,
@@ -546,4 +582,48 @@ pub fn render_dock_thumb(
         &m,
         0.20,
     ))
+}
+
+#[cfg(test)]
+mod pool_lens_tests {
+    use super::*;
+    use crate::glass::{Background, SceneField};
+
+    #[test]
+    fn pooled_lens_buffer_is_byte_identical_to_single_thread() {
+        for &dark in &[false, true] {
+            let bg = Background {
+                dark,
+                glows: [
+                    glass::GlowParam { cx: 0.2, cy: 0.3, scale: 0.9, alpha: 0.8, rgb: (250.0, 140.0, 190.0) },
+                    glass::GlowParam { cx: 0.8, cy: 0.4, scale: 0.8, alpha: 0.7, rgb: (120.0, 180.0, 255.0) },
+                    glass::GlowParam { cx: 0.5, cy: 0.9, scale: 0.85, alpha: 0.6, rgb: (255.0, 200.0, 160.0) },
+                    glass::GlowParam { cx: 0.4, cy: 0.6, scale: 0.75, alpha: 0.5, rgb: (180.0, 150.0, 255.0) },
+                ],
+                noise_time: 2.4,
+            };
+            let ctx = SceneField::build(&bg);
+            let style = LensStyle::dock_thumb(14.0);
+            let m = LensMotion { press: 0.2, hover: 0.3, ..Default::default() };
+            let (tw, th, scale, shadow_alpha) = (320usize, 90usize, 1.25f32, 0.13f32);
+            let got = render_lens_buffer(
+                &ctx, dark, tw, th, scale, tw as f32 * 0.5, th as f32 * 0.5,
+                180.0, 70.0, tw as f32 - 16.0, th as f32 - 16.0, &style, &m, shadow_alpha,
+            );
+            let s = scale.max(0.01);
+            let tw_px = (((tw as f32) * s).round() as usize).max(1);
+            let th_px = (((th as f32) * s).round() as usize).max(1);
+            assert_eq!(got.width() as usize, tw_px);
+            assert_eq!(got.height() as usize, th_px);
+
+            let mut expected = vec![0u8; tw_px * th_px * 4];
+            let sample = |x: f32, y: f32| glass::sample_scene_bg(&ctx, x, y);
+            render_lens_rows(
+                &sample, dark, tw_px, th_px, s, tw as f32 * 0.5, th as f32 * 0.5,
+                180.0, 70.0, tw as f32 - 16.0, th as f32 - 16.0, &style, &m, shadow_alpha,
+                0, th_px, &mut expected,
+            );
+            assert_eq!(got.as_bytes(), expected.as_slice(), "pooled lens buffer must be byte-identical (dark={dark})");
+        }
+    }
 }
