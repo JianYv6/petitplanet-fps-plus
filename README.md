@@ -97,8 +97,7 @@ cargo test
 
 - **[JianYv6](https://github.com/JianYv6)** — 作者
 - **[wxp203](https://github.com/wxp203)** — 贡献者
-- **[DeepSeek](https://www.deepseek.com)** — AI
-- **[Kimi](https://www.kimi.com)** — AI
+- AI — [DeepSeek](https://www.deepseek.com) / [Kimi](https://www.kimi.com)
 
 ## License
 
