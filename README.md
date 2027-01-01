@@ -103,6 +103,3 @@ cargo test
 
 MIT — 见 [LICENSE](LICENSE)。图标素材来自游戏内截图，版权归米哈游所有，
 本项目仅作非商业学习用途。
-
-窗口圆角与 Mica 相关实现参考 MIT 模板
-[slint-windows-mica-template](https://github.com/Secrtect/slint-windows-mica-template)。
