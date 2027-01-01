@@ -70,6 +70,14 @@ pub fn spawn(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) -> std::threa
         .expect("spawn engine thread")
 }
 
+fn waiting_attach_hint(game_running: bool) -> &'static str {
+    if game_running {
+        "已找到游戏进程，正在定位帧率地址…"
+    } else {
+        ""
+    }
+}
+
 fn wait_cmd(cmd_rx: &Receiver<Command>, dur: Duration, next_cmd: &mut Option<Command>) {
     match cmd_rx.recv_timeout(dur) {
         Ok(cmd) => *next_cmd = Some(cmd),
@@ -147,6 +155,13 @@ fn run(cmd_rx: Receiver<Command>, status_tx: Sender<Status>) {
                 if status.state != State::Waiting {
                     status = Status::default();
                     emit!(true);
+                } else {
+                    // 区分「真没开游戏」与「游戏已开但地址还没定位到」：通过卡片下方提示位告知真实原因
+                    let hint = waiting_attach_hint(process::is_game_exe_running());
+                    if status.note != hint {
+                        status.note = hint.to_string();
+                        emit!(true);
+                    }
                 }
                 wait_cmd(&cmd_rx, Duration::from_millis(400), &mut next_cmd);
                 continue;

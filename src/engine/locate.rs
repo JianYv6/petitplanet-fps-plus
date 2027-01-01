@@ -61,12 +61,33 @@ fn scan_chunk(buf: &[u8], chunk_base: u64) -> Option<(u64, u64)> {
     let (pos, target) = next_match(buf, chunk_base, 0)?;
     Some((chunk_base + pos as u64, target))
 }
+/// 从已读出的 DOS 头与 NT 头字节中解析 `SizeOfImage`（纯函数，便于单测覆盖真实 PE 布局）。
+///
+/// 布局偏移（`nt` 起点为 `PE\0\0` 签名）：
+/// - `0x00..0x04` Signature，`0x04..0x18` IMAGE_FILE_HEADER（20 字节）；
+/// - `0x18` 起为 IMAGE_OPTIONAL_HEADER64：`SectionAlignment` 在 `+0x20`（即 `nt` 的 `0x38`），
+///   **`SizeOfImage` 在 OptionalHeader 的 `+0x38`（即 `nt` 的 `0x18 + 0x38 = 0x50`）**。
+///
+/// 曾误用 `nt[0x38]` 读成 `SectionAlignment`（恰好也是 `0x1000` 页对齐且等于最小下界），
+/// 导致扫描范围只剩模块前 4KB 头部、永远定位不到目标。
+fn parse_size_of_image(dos: &[u8], nt: &[u8]) -> Option<u64> {
+    if dos.len() < 64 || &dos[0..2] != b"MZ" {
+        return None;
+    }
+    if nt.len() < 0x54 || &nt[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let size = u32::from_le_bytes([nt[0x50], nt[0x51], nt[0x52], nt[0x53]]) as u64;
+    // SizeOfImage 必须页对齐。上下界只是挡 PE 头损坏算出的离谱长度，不是扫描预算。
+    if !(0x1000..=0x4000_0000).contains(&size) || !size.is_multiple_of(0x1000) {
+        return None;
+    }
+    Some(size)
+}
+
 /// 读取远程模块的 SizeOfImage（PE 头），并做合理性校验。
 ///
-/// 扫描边界直接用镜像自身的大小，不再用固定常量。C 参考实现里 `0x6000000` 的上限是实测
-/// 镜像（`0x20B6000` = 34,299,904 B）的 2.9 倍，`0x2200000` 的兜底则是它向上取整到 2MB
-/// 的结果——两者都只是对镜像大小的估算。直接读 PE 头更准，也能避免把扫描延伸到相邻模块
-/// 的页里（那会扫到别人的代码、反算出无效目标）。
+/// 扫描边界直接用镜像自身的大小，不再用固定常量，避免把扫描延伸到相邻模块的页里。
 #[cfg(target_os = "windows")]
 fn image_size(handle: isize, base: u64) -> Option<u64> {
     unsafe {
@@ -79,11 +100,10 @@ fn image_size(handle: isize, base: u64) -> Option<u64> {
             64,
             &mut got,
         );
-        if ok == 0 || got < 64 || &dos[0..2] != b"MZ" {
+        if ok == 0 || got < 64 {
             return None;
         }
         let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
-        // IMAGE_NT_HEADERS64: Signature(4) + FileHeader(20) + OptionalHeader 中 SizeOfImage 位于 +0x38
         let mut nt = [0u8; 0x60];
         let ok = windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
             handle as _,
@@ -92,15 +112,10 @@ fn image_size(handle: isize, base: u64) -> Option<u64> {
             nt.len(),
             &mut got,
         );
-        if ok == 0 || got < nt.len() || &nt[0..4] != b"PE\0\0" {
+        if ok == 0 || got < 0x54 {
             return None;
         }
-        let size = u32::from_le_bytes([nt[0x38], nt[0x39], nt[0x3A], nt[0x3B]]) as u64;
-        // SizeOfImage 必须页对齐。上下界只是挡 PE 头损坏算出的离谱长度，不是扫描预算。
-        if !(0x1000..=0x4000_0000).contains(&size) || !size.is_multiple_of(0x1000) {
-            return None;
-        }
-        Some(size)
+        parse_size_of_image(&dos, &nt[..got])
     }
 }
 
@@ -231,6 +246,29 @@ mod tests {
         v.extend_from_slice(&disp.wrapping_sub(16).to_le_bytes()); // setter 晚 16 字节，同一地址需 disp-16
         v.push(0xC3);
         v
+    }
+
+    #[test]
+    fn size_of_image_reads_optional_header_not_section_alignment() {
+        let mut dos = [0u8; 64];
+        dos[0] = b'M';
+        dos[1] = b'Z';
+        dos[0x3C] = 0x80; // e_lfanew（仅 parse 校验 MZ，不依赖此处）
+        let mut nt = vec![0u8; 0x60];
+        nt[0..4].copy_from_slice(b"PE\0\0");
+        // nt + 0x38 处放 SectionAlignment = 0x1000（回归陷阱：不能把它当 SizeOfImage 返回）
+        nt[0x38..0x3C].copy_from_slice(&0x1000u32.to_le_bytes());
+        // nt + 0x50 处放真实 SizeOfImage = 0x20B6000
+        nt[0x50..0x54].copy_from_slice(&0x20B6000u32.to_le_bytes());
+        assert_eq!(parse_size_of_image(&dos, &nt), Some(0x20B6000));
+
+        // 非页对齐 / 超出合理上下界时拒绝
+        nt[0x50..0x54].copy_from_slice(&0x1234u32.to_le_bytes());
+        assert_eq!(parse_size_of_image(&dos, &nt), None);
+        nt[0x50..0x54].copy_from_slice(&0x0u32.to_le_bytes());
+        assert_eq!(parse_size_of_image(&dos, &nt), None);
+        // 缺少 MZ / PE 签名拒绝
+        assert_eq!(parse_size_of_image(&[0u8; 64], &nt), None);
     }
 
     #[test]
