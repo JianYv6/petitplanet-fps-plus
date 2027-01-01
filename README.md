@@ -93,10 +93,11 @@ cargo test
 内嵌 [MiSans](https://hyperos.mi.com/font/)（小米官方免费商用字体）子集，
 仅包含界面用字，详见 [NOTICE-MiSans.md](NOTICE-MiSans.md)。
 
-## 贡献者
+## 贡献者和 AI
 
 - **[JianYv6](https://github.com/JianYv6)** — 作者
-- **[DeepSeek](https://www.deepseek.com)** — AI 协作
+- **[DeepSeek](https://www.deepseek.com)** — AI
+- **[Kimi](https://www.kimi.com)** — AI
 
 ## License
 
