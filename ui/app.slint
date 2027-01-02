@@ -180,6 +180,29 @@ export component AppWindow inherits Window {
     in-out property <string> settings-tip: "";
     in-out property <bool> settings-tip-error: false;
 
+    // 版本检查与在线更新状态
+    in property <string> app-version: "v0.5.0";
+    in-out property <bool> auto-check-update: true;
+    in-out property <int> update-mirror-mode: 0;   // 0=自动 1=直连 2=自定义
+    in-out property <string> update-mirror-url: "";
+    in property <bool> update-available: false;
+    in property <bool> update-checking: false;
+    in property <string> update-latest-tag: "";
+    in property <string> update-settings-status: "";
+    in property <bool> update-settings-error: false;
+
+    // 独立更新弹窗状态（与设置弹窗共用纯白圆角卡片及 60fps 阻尼弹簧动效）
+    in-out property <bool> update-open: false;
+    // 0=发现新版本 1=下载中 2=校验与替换中 3=失败 4=已是最新/检查提示
+    in property <int> update-phase: 0;
+    in property <string> update-title: "";
+    in property <string> update-subtitle: "";
+    in property <string> update-notes: "";
+    in property <float> update-progress: 0.0;
+    in property <string> update-progress-text: "";
+    in property <string> update-error: "";
+    in property <string> update-release-url: "";
+
     // ── 液态玻璃 tile（Rust 折射渲染器每帧写入）──
     in property <image> card-tile;
     // 浮动导航选中玻璃滑块（整张画布固定，内部玻璃位置与形变由 Rust Spring 实时渲染）
@@ -212,9 +235,14 @@ export component AppWindow inherits Window {
     callback slider-changed(float);
     callback open-url(string);
     callback open-settings();
-    callback save-settings(bool, bool, bool, bool, string);
+    callback save-settings(bool, bool, bool, bool, string, bool, int, string);
     callback browse-game-path();
     callback detect-game-path();
+    callback check-update();
+    callback open-update-dialog();
+    callback start-update-download();
+    callback cancel-update-download();
+    callback ignore-current-update();
     // 大卡片 hover：鼠标局部坐标 + 进出（驱动柔光斑弹簧跟随与局部折射增强）
     callback card-hover-move(float, float);
     callback card-hover-changed(bool);
@@ -792,23 +820,45 @@ export component AppWindow inherits Window {
                 clicked => { root.toggle-run(); }
             }
         }
-        // 页脚（y520）：仓库 / B 站 / 版本 / 设置 / 风险提示
+        // 页脚（y520）：仓库 / B 站 / 版本（点击查更新） / 设置 / 新版本提示 / 风险提示
         IconLink {
-            x: 370px; y: 521px;
+            x: 356px; y: 521px;
             kind: 0;
             clicked => { root.open-url("https://github.com/JianYv6/petitplanet-fps-plus"); }
         }
         IconLink {
-            x: 392px; y: 521px;
+            x: 378px; y: 521px;
             kind: 1;
             clicked => { root.open-url("https://space.bilibili.com/37078491"); }
         }
-        Text {
-            x: 416px; y: 520px; width: 30px; height: 20px;
-            text: "v0.5";
-            font-size: 11px;
-            color: Theme.text-weak;
-            vertical-alignment: center;
+        // 版本号可点击触发检查更新（保留右侧 x:452 设置玻璃按钮坐标不变，与 glass::SETTINGS 严格对齐）
+        Rectangle {
+            x: 398px; y: 520px;
+            width: 50px; height: 20px;
+            border-radius: 5px;
+            background: ver-ta.has-hover ? Theme.hover : transparent;
+            animate background { duration: 140ms; }
+            Text {
+                width: 100%; height: 100%;
+                text: root.app-version;
+                font-size: 11px;
+                color: (ver-ta.has-hover || root.update-available) ? Theme.accent : Theme.text-weak;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate color { duration: 140ms; }
+            }
+            if root.update-available: Rectangle {
+                x: parent.width - 7px;
+                y: 2px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: #EF4444;
+            }
+            ver-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-update-dialog(); }
+            }
         }
         GlassSurface {
             x: 452px; y: 520px;
@@ -836,6 +886,26 @@ export component AppWindow inherits Window {
                 clicked => { root.open-settings(); }
             }
         }
+        if root.update-available: Rectangle {
+            x: 504px; y: 520px;
+            width: 66px; height: 20px;
+            border-radius: 10px;
+            background: badge-ta.has-hover ? Theme.accent : Theme.accent-glass;
+            animate background { duration: 140ms; }
+            Text {
+                width: 100%; height: 100%;
+                text: "有新版本";
+                font-size: 10px;
+                font-weight: 600;
+                color: white;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            badge-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-update-dialog(); }
+            }
+        }
         Text {
             x: 600px; y: 520px; width: 280px; height: 20px;
             text: "修改游戏进程内存 · 自担风险";
@@ -845,7 +915,7 @@ export component AppWindow inherits Window {
             vertical-alignment: center;
         }
 
-        // ── 设置浮层：纯白圆角设置卡片（挂载由 modal-layer-visible 控制）──
+        // ── 弹窗浮层（设置卡片 / 版本更新卡片共用遮罩与 60fps 阻尼弹簧动效）──
         // 挂载由 modal-layer-visible 控制：打开立即挂载，关闭播完收起动画后再卸载
         if root.modal-layer-visible: Rectangle {
             width: 100%;
@@ -859,34 +929,36 @@ export component AppWindow inherits Window {
                 opacity: root.modal-alpha;
             }
 
-            // 点击遮罩关闭
+            // 点击遮罩关闭（下载或校验进行中禁止误触关闭）
             TouchArea {
-                enabled: root.settings-open;
+                enabled: root.settings-open || (root.update-open && root.update-phase != 1 && root.update-phase != 2);
                 clicked => {
                     root.settings-open = false;
+                    root.update-open = false;
                 }
             }
 
-            // 纯白圆角设置卡片（不用液态玻璃，干净不透背景字）
-            Rectangle {
-                width: 540px;
-                // 预留提示文字折行的余量，避免提示行变高时把底部按钮挤出白色卡片
-                height: 480px;
+            // 1) 纯白圆角设置卡片（不用液态玻璃，干净不透背景字）
+            if root.settings-open: Rectangle {
+                width: 560px;
+                height: 516px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2 + root.modal-y-offset;
                 opacity: root.modal-alpha;
                 background: white;
-                border-radius: 28px;
+                border-radius: 26px;
                 border-width: 1px;
                 border-color: rgba(20, 30, 60, 0.08);
-
 
                 // 吞掉卡片内点击，防止穿透关闭
                 TouchArea { enabled: root.settings-open; }
 
                 VerticalLayout {
-                    padding: 22px;
-                    spacing: 13px;
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    padding-top: 18px;
+                    padding-bottom: 18px;
+                    spacing: 9px;
 
                     // 标题行
                     HorizontalLayout {
@@ -894,14 +966,14 @@ export component AppWindow inherits Window {
                             text: "设置";
                             font-family: "MiSans";
                             font-weight: 600;
-                            font-size: 17px;
+                            font-size: 16px;
                             color: #20252B;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
                         Rectangle {
-                            width: 28px;
-                            height: 28px;
+                            width: 26px;
+                            height: 26px;
                             border-radius: 8px;
                             background: close-set-ta.has-hover ? #E7ECF5 : transparent;
                             Text {
@@ -924,7 +996,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
-                            spacing: 2px;
+                            spacing: 1px;
                             horizontal-stretch: 1;
                             Text {
                                 text: "自动启动游戏并解锁帧率";
@@ -953,7 +1025,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
-                            spacing: 2px;
+                            spacing: 1px;
                             horizontal-stretch: 1;
                             Text {
                                 text: "自动启动后最小化到托盘";
@@ -982,7 +1054,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
-                            spacing: 2px;
+                            spacing: 1px;
                             horizontal-stretch: 1;
                             Text {
                                 text: "启动游戏后最小化到托盘";
@@ -1011,7 +1083,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
-                            spacing: 2px;
+                            spacing: 1px;
                             horizontal-stretch: 1;
                             Text {
                                 text: "关闭游戏后自动退出";
@@ -1038,7 +1110,7 @@ export component AppWindow inherits Window {
 
                     // 游戏路径
                     VerticalLayout {
-                        spacing: 6px;
+                        spacing: 5px;
                         Text {
                             text: "游戏路径";
                             font-family: "MiSans";
@@ -1050,8 +1122,8 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             Rectangle {
                                 horizontal-stretch: 1;
-                                height: 36px;
-                                border-radius: 10px;
+                                height: 34px;
+                                border-radius: 9px;
                                 background: #F3F5F9;
                                 border-width: 1px;
                                 border-color: path-input.has-focus ? #1E76ED : Theme.card-border;
@@ -1059,8 +1131,8 @@ export component AppWindow inherits Window {
                                 animate border-color { duration: 140ms; }
 
                                 Text {
-                                    x: 12px;
-                                    width: parent.width - 24px;
+                                    x: 10px;
+                                    width: parent.width - 20px;
                                     height: parent.height;
                                     text: "例如 D:\\Games\\PetitPlanet\\PetitPlanet.exe";
                                     font-size: 12px;
@@ -1069,8 +1141,8 @@ export component AppWindow inherits Window {
                                     visible: path-input.text == "";
                                 }
                                 path-scroll := Rectangle {
-                                    x: 12px;
-                                    width: parent.width - 24px;
+                                    x: 10px;
+                                    width: parent.width - 20px;
                                     height: parent.height;
                                     clip: true;
 
@@ -1099,15 +1171,15 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Rectangle {
-                                width: 58px;
-                                height: 36px;
-                                border-radius: 10px;
+                                width: 54px;
+                                height: 34px;
+                                border-radius: 9px;
                                 background: detect-ta.has-hover ? #E7ECF5 : #F3F5F9;
                                 border-width: 1px;
                                 border-color: #E2E6EF;
                                 Text {
                                     text: "检测";
-                                    font-size: 13px;
+                                    font-size: 12px;
                                     color: #4A5260;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -1118,15 +1190,15 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Rectangle {
-                                width: 62px;
-                                height: 36px;
-                                border-radius: 10px;
+                                width: 56px;
+                                height: 34px;
+                                border-radius: 9px;
                                 background: browse-ta.has-hover ? #E7ECF5 : #F3F5F9;
                                 border-width: 1px;
                                 border-color: #E2E6EF;
                                 Text {
                                     text: "浏览";
-                                    font-size: 13px;
+                                    font-size: 12px;
                                     color: #4A5260;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -1139,11 +1211,195 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // 提示信息
-                    if root.settings-tip != "": Text {
-                        text: root.settings-tip;
+                    Rectangle { height: 1px; background: #EDF0F5; }
+
+                    // 开关 5：启动时自动检查更新
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 1px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "启动时自动检查软件更新";
+                                font-family: "MiSans";
+                                font-weight: 600;
+                                font-size: 13px;
+                                color: #20252B;
+                            }
+                            Text {
+                                text: "后台静默检查新版本并在页脚温和提示，不打断游戏";
+                                font-size: 11px;
+                                color: #6B7280;
+                            }
+                        }
+                        Rectangle {
+                            width: 44px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            ToggleSwitch {
+                                checked <=> root.auto-check-update;
+                            }
+                        }
+                    }
+
+                    // 更新加速源 + 检查更新
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "更新加速";
+                            font-family: "MiSans";
+                            font-weight: 600;
+                            font-size: 13px;
+                            color: #20252B;
+                            vertical-alignment: center;
+                        }
+                        // 三段切换：自动 / 直连 / 自定义
+                        Rectangle {
+                            width: 196px;
+                            height: 30px;
+                            border-radius: 9px;
+                            background: #F3F5F9;
+                            border-width: 1px;
+                            border-color: #E2E6EF;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 7px;
+                                    background: root.update-mirror-mode == 0 ? white : (m0-ta.has-hover ? #E7ECF5 : transparent);
+                                    Text {
+                                        text: "自动";
+                                        font-size: 11px;
+                                        font-weight: root.update-mirror-mode == 0 ? 600 : 500;
+                                        color: root.update-mirror-mode == 0 ? #1E76ED : #4A5260;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    m0-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.update-mirror-mode = 0; }
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 7px;
+                                    background: root.update-mirror-mode == 1 ? white : (m1-ta.has-hover ? #E7ECF5 : transparent);
+                                    Text {
+                                        text: "直连";
+                                        font-size: 11px;
+                                        font-weight: root.update-mirror-mode == 1 ? 600 : 500;
+                                        color: root.update-mirror-mode == 1 ? #1E76ED : #4A5260;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    m1-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.update-mirror-mode = 1; }
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 7px;
+                                    background: root.update-mirror-mode == 2 ? white : (m2-ta.has-hover ? #E7ECF5 : transparent);
+                                    Text {
+                                        text: "自定义";
+                                        font-size: 11px;
+                                        font-weight: root.update-mirror-mode == 2 ? 600 : 500;
+                                        color: root.update-mirror-mode == 2 ? #1E76ED : #4A5260;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    m2-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.update-mirror-mode = 2; }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: root.app-version;
+                            font-size: 11px;
+                            color: #6B7280;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: 80px;
+                            height: 30px;
+                            border-radius: 9px;
+                            background: chk-ta.has-hover ? #E7ECF5 : #F3F5F9;
+                            border-width: 1px;
+                            border-color: #E2E6EF;
+                            Text {
+                                text: root.update-checking ? "检查中…" : "检查更新";
+                                font-size: 12px;
+                                color: root.update-checking ? #8A93A2 : #1E76ED;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            chk-ta := TouchArea {
+                                enabled: !root.update-checking;
+                                mouse-cursor: pointer;
+                                clicked => { root.check-update(); }
+                            }
+                        }
+                    }
+
+                    // 自定义镜像地址输入框（仅在自定义模式显示）
+                    if root.update-mirror-mode == 2: Rectangle {
+                        height: 32px;
+                        border-radius: 9px;
+                        background: #F3F5F9;
+                        border-width: 1px;
+                        border-color: mirror-input.has-focus ? #1E76ED : #E2E6EF;
+                        clip: true;
+
+                        Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: "自定义加速前缀，如 https://ghfast.top/ 或支持 {url}";
+                            font-size: 11px;
+                            color: #6B7280;
+                            vertical-alignment: center;
+                            visible: mirror-input.text == "";
+                        }
+                        mirror-scroll := Rectangle {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            clip: true;
+                            mirror-input := TextInput {
+                                x: 0px;
+                                width: max(parent.width, self.preferred-width + 4px);
+                                height: parent.height;
+                                text <=> root.update-mirror-url;
+                                font-size: 11px;
+                                color: #20252B;
+                                single-line: true;
+                                vertical-alignment: center;
+                                cursor-position-changed(pos) => {
+                                    if (self.x + pos.x > mirror-scroll.width - 4px) {
+                                        self.x = mirror-scroll.width - 4px - pos.x;
+                                    } else if (self.x + pos.x < 0px) {
+                                        self.x = -pos.x;
+                                    }
+                                }
+                                edited => {
+                                    if (self.x < min(0px, mirror-scroll.width - self.preferred-width - 4px)) {
+                                        self.x = min(0px, mirror-scroll.width - self.preferred-width - 4px);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 提示信息（设置校验或检查更新结果）
+                    if root.settings-tip != "" || root.update-settings-status != "": Text {
+                        text: root.settings-tip != "" ? root.settings-tip : root.update-settings-status;
                         font-size: 11px;
-                        color: root.settings-tip-error ? Theme.danger : Theme.ok;
+                        color: (root.settings-tip != "" ? root.settings-tip-error : root.update-settings-error) ? Theme.danger : Theme.ok;
                         wrap: word-wrap;
                     }
 
@@ -1155,7 +1411,7 @@ export component AppWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                         Rectangle {
                             width: 76px;
-                            height: 36px;
+                            height: 34px;
                             border-radius: 10px;
                             background: cancel-ta.has-hover ? #E7ECF5 : #F3F5F9;
                             border-width: 1px;
@@ -1174,7 +1430,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             width: 96px;
-                            height: 36px;
+                            height: 34px;
                             border-radius: 10px;
                             background: save-ta.has-hover ? #2A77F5 : #1E76ED;
                             Text {
@@ -1189,8 +1445,275 @@ export component AppWindow inherits Window {
                             save-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
-                                    root.save-settings(root.auto-start, root.auto-minimize, root.minimize-on-launch, root.auto-exit, root.game-path);
+                                    root.save-settings(
+                                        root.auto-start,
+                                        root.auto-minimize,
+                                        root.minimize-on-launch,
+                                        root.auto-exit,
+                                        root.game-path,
+                                        root.auto-check-update,
+                                        root.update-mirror-mode,
+                                        root.update-mirror-url
+                                    );
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2) 纯白圆角版本更新卡片
+            if root.update-open: Rectangle {
+                width: 520px;
+                height: 416px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2 + root.modal-y-offset;
+                opacity: root.modal-alpha;
+                background: white;
+                border-radius: 26px;
+                border-width: 1px;
+                border-color: rgba(20, 30, 60, 0.08);
+
+                TouchArea { enabled: root.update-open; }
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+
+                    // 标题行
+                    HorizontalLayout {
+                        Text {
+                            text: root.update-title;
+                            font-family: "MiSans";
+                            font-weight: 600;
+                            font-size: 17px;
+                            color: #20252B;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.update-phase != 1 && root.update-phase != 2: Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 8px;
+                            background: close-upd-ta.has-hover ? #E7ECF5 : transparent;
+                            Text {
+                                text: "✕";
+                                font-size: 13px;
+                                color: #4A5260;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            close-upd-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.update-open = false; }
+                            }
+                        }
+                    }
+
+                    // 版本副标题与元信息
+                    if root.update-subtitle != "": Text {
+                        text: root.update-subtitle;
+                        font-size: 12px;
+                        color: #6B7280;
+                    }
+
+                    Rectangle { height: 1px; background: #EDF0F5; }
+
+                    // 更新日志展示区（使用系统字体 Microsoft YaHei UI 渲染任意动态 Release Notes，杜绝缺字方块）
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 12px;
+                        background: #F6F8FC;
+                        border-width: 1px;
+                        border-color: #EAEEF6;
+                        clip: true;
+
+                        notes-scroll := Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.width;
+                            content-height: max(self.height, notes-text.preferred-height + 24px);
+
+                            notes-text := Text {
+                                x: 14px;
+                                y: 12px;
+                                width: parent.width - 28px;
+                                text: root.update-notes != "" ? root.update-notes : "暂无更新说明。";
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12px;
+                                color: #374151;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 正在解锁时的温馨提示
+                    if root.running && root.update-phase == 0: Text {
+                        text: "提示：更新完成后将自动重启本软件，游戏帧率会短暂恢复。";
+                        font-size: 11px;
+                        color: #D97706;
+                    }
+
+                    // 下载 / 校验进度区
+                    if root.update-phase == 1 || root.update-phase == 2: VerticalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            height: 8px;
+                            border-radius: 4px;
+                            background: #E8EDF5;
+                            clip: true;
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                height: 100%;
+                                width: parent.width * max(0.0, min(1.0, root.update-progress));
+                                border-radius: 4px;
+                                background: #1E76ED;
+                                animate width { duration: 100ms; easing: ease-out; }
+                            }
+                        }
+                        Text {
+                            text: root.update-progress-text;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            color: #4A5260;
+                        }
+                    }
+
+                    // 错误提示区
+                    if root.update-phase == 3 && root.update-error != "": Rectangle {
+                        border-radius: 10px;
+                        background: #FEF2F2;
+                        border-width: 1px;
+                        border-color: #FECACA;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            Text {
+                                text: root.update-error;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 11px;
+                                color: #DC2626;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 底部操作栏
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        if root.update-phase == 0: Rectangle {
+                            width: 82px;
+                            height: 34px;
+                            border-radius: 10px;
+                            background: ign-ta.has-hover ? #F3F5F9 : transparent;
+                            Text {
+                                text: "跳过此版本";
+                                font-size: 12px;
+                                color: #6B7280;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            ign-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.ignore-current-update(); }
+                            }
+                        }
+
+                        if (root.update-phase == 0 || root.update-phase == 3) && root.update-release-url != "": Rectangle {
+                            width: 88px;
+                            height: 34px;
+                            border-radius: 10px;
+                            background: web-ta.has-hover ? #F3F5F9 : transparent;
+                            Text {
+                                text: "手动下载";
+                                font-size: 12px;
+                                color: #1E76ED;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            web-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-url(root.update-release-url); }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        if root.update-phase == 0 || root.update-phase == 3 || root.update-phase == 4: Rectangle {
+                            width: 74px;
+                            height: 34px;
+                            border-radius: 10px;
+                            background: upd-later-ta.has-hover ? #E7ECF5 : #F3F5F9;
+                            border-width: 1px;
+                            border-color: #E2E6EF;
+                            Text {
+                                text: root.update-phase == 0 ? "稍后" : "关闭";
+                                font-size: 13px;
+                                color: #4A5260;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            upd-later-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.update-open = false; }
+                            }
+                        }
+
+                        if root.update-phase == 0 || root.update-phase == 3: Rectangle {
+                            width: 104px;
+                            height: 34px;
+                            border-radius: 10px;
+                            background: upd-go-ta.has-hover ? #2A77F5 : #1E76ED;
+                            Text {
+                                text: root.update-phase == 3 ? "重试更新" : "立即更新";
+                                font-family: "MiSans";
+                                font-weight: 600;
+                                font-size: 13px;
+                                color: white;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            upd-go-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.start-update-download(); }
+                            }
+                        }
+
+                        if root.update-phase == 1: Rectangle {
+                            width: 96px;
+                            height: 34px;
+                            border-radius: 10px;
+                            background: upd-can-ta.has-hover ? #FEE2E2 : #FEF2F2;
+                            border-width: 1px;
+                            border-color: #FECACA;
+                            Text {
+                                text: "取消下载";
+                                font-size: 13px;
+                                color: #DC2626;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            upd-can-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.cancel-update-download(); }
+                            }
+                        }
+
+                        if root.update-phase == 2: Rectangle {
+                            width: 120px;
+                            height: 34px;
+                            border-radius: 10px;
+                            background: #E7ECF5;
+                            Text {
+                                text: "正在替换重启…";
+                                font-size: 12px;
+                                color: #6B7280;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
                             }
                         }
                     }
