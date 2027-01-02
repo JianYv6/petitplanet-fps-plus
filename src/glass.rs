@@ -33,7 +33,7 @@ pub const PROGRESS_TRACK: Rect = Rect { x: 370.0, y: 164.0, w: 510.0, h: 28.0 };
 pub const INPUT: Rect = Rect { x: 422.0, y: 204.0, w: 120.0, h: 36.0 };
 pub const APPLY: Rect = Rect { x: 552.0, y: 204.0, w: 72.0, h: 36.0 };
 pub const LAUNCH: Rect = Rect { x: 370.0, y: 458.0, w: 176.0, h: 48.0 };
-pub const SETTINGS: Rect = Rect { x: 452.0, y: 520.0, w: 44.0, h: 20.0 };
+pub const SETTINGS: Rect = Rect { x: 418.0, y: 520.0, w: 44.0, h: 20.0 };
 /// 浮动导航（参考 Lens dock）：外框槽与选中玻璃滑块几何（逻辑像素）
 pub const DOCK: Rect = Rect { x: 370.0, y: 90.0, w: 510.0, h: 66.0 };
 pub const DOCK_THUMB_W: f32 = 100.4;

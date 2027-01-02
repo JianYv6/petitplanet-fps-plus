@@ -820,48 +820,20 @@ export component AppWindow inherits Window {
                 clicked => { root.toggle-run(); }
             }
         }
-        // 页脚（y520）：仓库 / B 站 / 版本（点击查更新） / 设置 / 新版本提示 / 风险提示
+        // 页脚（y520）：仓库 / B 站 / 设置 / 自适应版本（点击查更新）+ 新版本提示 / 风险提示
         IconLink {
-            x: 356px; y: 521px;
+            x: 370px; y: 521px;
             kind: 0;
             clicked => { root.open-url("https://github.com/JianYv6/petitplanet-fps-plus"); }
         }
         IconLink {
-            x: 378px; y: 521px;
+            x: 392px; y: 521px;
             kind: 1;
             clicked => { root.open-url("https://space.bilibili.com/37078491"); }
         }
-        // 版本号可点击触发检查更新（保留右侧 x:452 设置玻璃按钮坐标不变，与 glass::SETTINGS 严格对齐）
-        Rectangle {
-            x: 398px; y: 520px;
-            width: 50px; height: 20px;
-            border-radius: 5px;
-            background: ver-ta.has-hover ? Theme.hover : transparent;
-            animate background { duration: 140ms; }
-            Text {
-                width: 100%; height: 100%;
-                text: root.app-version;
-                font-size: 11px;
-                color: (ver-ta.has-hover || root.update-available) ? Theme.accent : Theme.text-weak;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                animate color { duration: 140ms; }
-            }
-            if root.update-available: Rectangle {
-                x: parent.width - 7px;
-                y: 2px;
-                width: 6px;
-                height: 6px;
-                border-radius: 3px;
-                background: #EF4444;
-            }
-            ver-ta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.open-update-dialog(); }
-            }
-        }
+        // 设置玻璃按钮：与 src/glass.rs 中 glass::SETTINGS (x:418, y:520, w:44, h:20) 严格对齐
         GlassSurface {
-            x: 452px; y: 520px;
+            x: 418px; y: 520px;
             width: 44px; height: 20px;
             margin: 10px;
             tile: root.settings-tile;
@@ -886,24 +858,59 @@ export component AppWindow inherits Window {
                 clicked => { root.open-settings(); }
             }
         }
-        if root.update-available: Rectangle {
-            x: 504px; y: 520px;
-            width: 66px; height: 20px;
-            border-radius: 10px;
-            background: badge-ta.has-hover ? Theme.accent : Theme.accent-glass;
-            animate background { duration: 140ms; }
-            Text {
-                width: 100%; height: 100%;
-                text: "有新版本";
-                font-size: 10px;
-                font-weight: 600;
-                color: white;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+        // 版本号（按文本实际宽度自适应，兼容 v0.6.0-preview.1 等较长标签）+ 新版本胶囊
+        HorizontalLayout {
+            x: 468px; y: 520px;
+            width: 248px; height: 20px;
+            spacing: 6px;
+            alignment: start;
+
+            Rectangle {
+                width: ver-text.preferred-width + 12px;
+                height: 20px;
+                border-radius: 5px;
+                background: ver-ta.has-hover ? Theme.hover : transparent;
+                animate background { duration: 140ms; }
+                ver-text := Text {
+                    width: 100%; height: 100%;
+                    text: root.app-version;
+                    font-size: 11px;
+                    color: (ver-ta.has-hover || root.update-available) ? Theme.accent : Theme.text-weak;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    animate color { duration: 140ms; }
+                }
+                if root.update-available: Rectangle {
+                    x: parent.width - 5px;
+                    y: 2px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: #EF4444;
+                }
+                ver-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-update-dialog(); }
+                }
             }
-            badge-ta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.open-update-dialog(); }
+            if root.update-available: Rectangle {
+                width: 62px; height: 20px;
+                border-radius: 10px;
+                background: badge-ta.has-hover ? Theme.accent : Theme.accent-glass;
+                animate background { duration: 140ms; }
+                Text {
+                    width: 100%; height: 100%;
+                    text: "有新版本";
+                    font-size: 10px;
+                    font-weight: 600;
+                    color: white;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                badge-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-update-dialog(); }
+                }
             }
         }
         Text {
