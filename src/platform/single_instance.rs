@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::cell::Cell;
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0,
@@ -23,8 +24,8 @@ mod imp {
     }
 
     pub struct SingleInstanceGuard {
-        mutex: isize,
-        wake_event: isize,
+        mutex: Cell<isize>,
+        wake_event: Cell<isize>,
     }
 
     impl SingleInstanceGuard {
@@ -38,8 +39,8 @@ mod imp {
                 // 系统对象创建异常时放行，避免意外阻塞启动
                 let ev = unsafe { CreateEventW(null(), 0, 0, event_name.as_ptr()) };
                 return Some(Self {
-                    mutex: 0,
-                    wake_event: ev as isize,
+                    mutex: Cell::new(0),
+                    wake_event: Cell::new(ev as isize),
                 });
             }
 
@@ -51,30 +52,38 @@ mod imp {
 
             let ev = unsafe { CreateEventW(null(), 0, 0, event_name.as_ptr()) };
             Some(Self {
-                mutex: mutex as isize,
-                wake_event: ev as isize,
+                mutex: Cell::new(mutex as isize),
+                wake_event: Cell::new(ev as isize),
             })
         }
 
         /// 非阻塞检查并消费一次唤醒信号（供主线程轮询调用）。
         pub fn take_activation(&self) -> bool {
-            if self.wake_event == 0 {
+            let ev = self.wake_event.get();
+            if ev == 0 {
                 return false;
             }
-            unsafe { WaitForSingleObject(self.wake_event as _, 0) == WAIT_OBJECT_0 }
+            unsafe { WaitForSingleObject(ev as _, 0) == WAIT_OBJECT_0 }
+        }
+
+        /// 提前释放单实例互斥锁与唤醒事件（供在线更新重启拉起新进程前调用，避免新进程误判重复启动）。
+        pub fn release(&self) {
+            unsafe {
+                let ev = self.wake_event.replace(0);
+                if ev != 0 {
+                    CloseHandle(ev as _);
+                }
+                let m = self.mutex.replace(0);
+                if m != 0 {
+                    CloseHandle(m as _);
+                }
+            }
         }
     }
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
-            unsafe {
-                if self.wake_event != 0 {
-                    CloseHandle(self.wake_event as _);
-                }
-                if self.mutex != 0 {
-                    CloseHandle(self.mutex as _);
-                }
-            }
+            self.release();
         }
     }
 
@@ -110,6 +119,8 @@ mod imp {
         pub fn take_activation(&self) -> bool {
             false
         }
+
+        pub fn release(&self) {}
     }
 }
 

@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, UpdateMirrorMode};
 use crate::engine::process::LaunchOutcome;
 use crate::engine::{self, Command, Method, State, Status, FPS_MAX, FPS_MIN};
 use crate::glass::{self, Background, Hover};
 use crate::lens_glass;
 use crate::platform::{self, TitlebarButtons, WindowAttributes, WindowFrame};
+use crate::updater::{self, ReleaseInfo, UpdateCommand, UpdateEvent};
 
 use crate::{AppWindow, Theme, WindowControls};
 
@@ -393,13 +394,13 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, dt: f32, fx: &Timer) {
         if !fx.running() { fx.restart(); }
     }
 
-    let settings_open = ui.get_settings_open();
+    let any_modal_open = ui.get_settings_open() || ui.get_update_open();
     // 打开/关闭状态切换沿：交给 16ms anim_fx 定时器做 60fps 弹性滑入/淡出
-    if settings_open != st.modal_open_prev {
-        st.modal_open_prev = settings_open;
-        st.modal_anim_phase = if settings_open { 1 } else { 2 };
+    if any_modal_open != st.modal_open_prev {
+        st.modal_open_prev = any_modal_open;
+        st.modal_anim_phase = if any_modal_open { 1 } else { 2 };
         st.modal_anim_t = 0.0;
-        if settings_open {
+        if any_modal_open {
             ui.set_modal_layer_visible(true);
             ui.set_modal_alpha(0.0);
             ui.set_modal_y_offset(28.0);
@@ -411,9 +412,9 @@ fn sync_glass(ui: &AppWindow, st: &mut GlassState, dt: f32, fx: &Timer) {
     // 让 16ms 动画帧独占主线程；回到主界面后的第一帧通过 force_after_anim 强制补刷最新贴图。
     // 注意：dock 滑动期间不再冻结主界面折射贴图（冻结会让玻璃内背景落后于外部流光，解冻瞬间光团跳变）。
     let anim_busy = st.modal_anim_phase != 0 || ui.get_modal_layer_visible();
-    let force_after_anim = st.was_anim_busy && !anim_busy && !settings_open;
+    let force_after_anim = st.was_anim_busy && !anim_busy && !any_modal_open;
     st.was_anim_busy = anim_busy;
-    if settings_open || anim_busy {
+    if any_modal_open || anim_busy {
         st.frame_idx = st.frame_idx.wrapping_add(1);
         return;
     }
@@ -516,6 +517,8 @@ pub fn run() {
         return;
     };
     let instance_guard = Rc::new(instance_guard);
+    // 后台异步清理上次在线更新遗留的 `.old` / `.update.tmp` 文件
+    updater::replace::cleanup_old_files_on_startup();
 
     let dark = platform::is_system_dark_mode();
     let win11 = crate::sys_info::is_win11();
@@ -535,6 +538,7 @@ pub fn run() {
     let ui = AppWindow::new().expect("create window");
     ui.global::<Theme>().set_dark(dark);
     ui.set_ui_scale(ui_scale);
+    ui.set_app_version(SharedString::from(updater::version::display_version()));
     ui.set_target(initial_target as i32);
     ui.set_custom_text(SharedString::from(""));
     ui.set_auto_start(initial_cfg.auto_start);
@@ -542,6 +546,9 @@ pub fn run() {
     ui.set_minimize_on_launch(initial_cfg.minimize_on_launch);
     ui.set_auto_exit(initial_cfg.auto_exit);
     ui.set_game_path(SharedString::from(initial_cfg.game_path.as_str()));
+    ui.set_auto_check_update(initial_cfg.auto_check_update);
+    ui.set_update_mirror_mode(initial_cfg.update_mirror_mode.to_index());
+    ui.set_update_mirror_url(SharedString::from(initial_cfg.update_mirror_url.as_str()));
 
     // ---- 液态玻璃：渲染状态 + 动效小定时器 + 流光初值（首帧即有 tile）----
     let glass_state = Rc::new(RefCell::new(GlassState::new(dark)));
@@ -590,6 +597,29 @@ pub fn run() {
     // ---- 托盘 ----
     let tray = crate::tray::create();
     let tray_ref = Rc::new(tray);
+
+    // ---- 版本检查与在线更新后台工作线程 ----
+    let updater_handle = Rc::new(updater::spawn());
+    let latest_release: Rc<RefCell<Option<ReleaseInfo>>> = Rc::new(RefCell::new(None));
+    let updating_busy = Rc::new(Cell::new(false));
+    let open_dialog_on_check = Rc::new(Cell::new(false));
+    let pending_restart: Rc<RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>>> =
+        Rc::new(RefCell::new(None));
+
+    // 启动后延迟 1.5s 执行自动静默检查更新（避开首帧渲染与游戏拉起高峰，且带 6 小时节流）
+    let auto_check_timer = Timer::default();
+    if initial_cfg.auto_check_update && updater::should_auto_check(initial_cfg.last_update_check) {
+        let updater_ref = Rc::clone(&updater_handle);
+        let cfg_ref = Rc::clone(&cfg_cell);
+        auto_check_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), move || {
+            let cfg = cfg_ref.borrow();
+            let _ = updater_ref.cmd_tx.send(UpdateCommand::Check {
+                manual: false,
+                mirror_mode: cfg.update_mirror_mode,
+                mirror_url: cfg.update_mirror_url.clone(),
+            });
+        });
+    }
 
     // ---- 动画定时器（呼吸灯 / 流动彩光）----
     // 窗口被原生 SW_HIDE 藏进托盘时，Slint 并不知道窗口已经不可见，
@@ -810,46 +840,200 @@ pub fn run() {
     {
         let weak = ui.as_weak();
         let cfg_cell = Rc::clone(&cfg_cell);
-        ui.on_save_settings(move |auto_start, auto_minimize, minimize_on_launch, auto_exit, game_path| {
-            let Some(u) = weak.upgrade() else { return };
-            let cleaned_path = game_path.trim().trim_matches('"').to_string();
-            if auto_start && cleaned_path.is_empty() {
-                u.set_settings_tip(SharedString::from("开启自动启动前请先设置游戏路径"));
-                u.set_settings_tip_error(true);
-                return;
-            }
-            if auto_start && !std::path::Path::new(&cleaned_path).is_file() {
-                u.set_settings_tip(SharedString::from("警告：当前路径未找到文件，保存后请确认路径正确"));
-                u.set_settings_tip_error(true);
-            } else {
-                u.set_settings_tip(SharedString::from("设置已保存"));
-                u.set_settings_tip_error(false);
-            }
+        ui.on_save_settings(
+            move |auto_start,
+                  auto_minimize,
+                  minimize_on_launch,
+                  auto_exit,
+                  game_path,
+                  auto_check_update,
+                  mirror_mode_idx,
+                  mirror_url| {
+                let Some(u) = weak.upgrade() else { return };
+                let cleaned_path = game_path.trim().trim_matches('"').to_string();
+                let mirror_mode = UpdateMirrorMode::from_index(mirror_mode_idx);
+                let cleaned_mirror = mirror_url.trim().to_string();
 
-            let mut cfg = cfg_cell.borrow_mut();
-            cfg.auto_start = auto_start;
-            cfg.auto_minimize = auto_minimize;
-            cfg.minimize_on_launch = minimize_on_launch;
-            cfg.auto_exit = auto_exit;
-            cfg.game_path = cleaned_path.clone();
-            cfg.target_fps = (u.get_target() as u32).clamp(FPS_MIN, FPS_MAX);
-            match config::save(&cfg) {
-                Ok(()) => {
-                    log(format!(
-                        "保存设置：auto_start={} auto_minimize={} minimize_on_launch={} auto_exit={} game_path={:?} target_fps={}",
-                        cfg.auto_start, cfg.auto_minimize, cfg.minimize_on_launch, cfg.auto_exit, cfg.game_path, cfg.target_fps
+                if auto_start && cleaned_path.is_empty() {
+                    u.set_settings_tip(SharedString::from("开启自动启动前请先设置游戏路径"));
+                    u.set_settings_tip_error(true);
+                    return;
+                }
+                if mirror_mode == UpdateMirrorMode::Custom
+                    && !cleaned_mirror.is_empty()
+                    && !(cleaned_mirror.starts_with("https://")
+                        || cleaned_mirror.starts_with("http://"))
+                {
+                    u.set_settings_tip(SharedString::from(
+                        "自定义加速地址需以 https:// 或 http:// 开头",
                     ));
-                    u.set_game_path(SharedString::from(cleaned_path));
-                    if !u.get_settings_tip_error() {
-                        u.set_settings_open(false);
+                    u.set_settings_tip_error(true);
+                    return;
+                }
+
+                if auto_start && !std::path::Path::new(&cleaned_path).is_file() {
+                    u.set_settings_tip(SharedString::from(
+                        "警告：当前路径未找到文件，保存后请确认路径正确",
+                    ));
+                    u.set_settings_tip_error(true);
+                } else {
+                    u.set_settings_tip(SharedString::from("设置已保存"));
+                    u.set_settings_tip_error(false);
+                }
+
+                let mut cfg = cfg_cell.borrow_mut();
+                cfg.auto_start = auto_start;
+                cfg.auto_minimize = auto_minimize;
+                cfg.minimize_on_launch = minimize_on_launch;
+                cfg.auto_exit = auto_exit;
+                cfg.game_path = cleaned_path.clone();
+                cfg.target_fps = (u.get_target() as u32).clamp(FPS_MIN, FPS_MAX);
+                cfg.auto_check_update = auto_check_update;
+                cfg.update_mirror_mode = mirror_mode;
+                cfg.update_mirror_url = cleaned_mirror.clone();
+                match config::save(&cfg) {
+                    Ok(()) => {
+                        log(format!(
+                            "保存设置：auto_start={} auto_minimize={} minimize_on_launch={} auto_exit={} game_path={:?} target_fps={} auto_check_update={} mirror_mode={:?}",
+                            cfg.auto_start,
+                            cfg.auto_minimize,
+                            cfg.minimize_on_launch,
+                            cfg.auto_exit,
+                            cfg.game_path,
+                            cfg.target_fps,
+                            cfg.auto_check_update,
+                            cfg.update_mirror_mode,
+                        ));
+                        u.set_game_path(SharedString::from(cleaned_path));
+                        u.set_update_mirror_url(SharedString::from(cleaned_mirror));
+                        if !u.get_settings_tip_error() {
+                            u.set_settings_open(false);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("保存配置失败：{err}");
+                        log(&msg);
+                        u.set_settings_tip(SharedString::from(msg));
+                        u.set_settings_tip_error(true);
                     }
                 }
-                Err(err) => {
-                    let msg = format!("保存配置失败：{err}");
-                    log(&msg);
-                    u.set_settings_tip(SharedString::from(msg));
-                    u.set_settings_tip_error(true);
-                }
+            },
+        );
+    }
+
+    // ---- 版本检查与在线更新回调 ----
+    {
+        let weak = ui.as_weak();
+        let updater_ref = Rc::clone(&updater_handle);
+        let open_flag = Rc::clone(&open_dialog_on_check);
+        ui.on_check_update(move || {
+            let Some(u) = weak.upgrade() else { return };
+            if u.get_update_checking() {
+                return;
+            }
+            open_flag.set(false);
+            u.set_settings_tip(SharedString::from(""));
+            u.set_update_settings_status(SharedString::from("正在检查更新…"));
+            u.set_update_settings_error(false);
+            let mode = UpdateMirrorMode::from_index(u.get_update_mirror_mode());
+            let mirror = u.get_update_mirror_url().to_string();
+            let _ = updater_ref.cmd_tx.send(UpdateCommand::Check {
+                manual: true,
+                mirror_mode: mode,
+                mirror_url: mirror,
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let updater_ref = Rc::clone(&updater_handle);
+        let cfg_ref = Rc::clone(&cfg_cell);
+        let rel_cell = Rc::clone(&latest_release);
+        let busy_cell = Rc::clone(&updating_busy);
+        let open_flag = Rc::clone(&open_dialog_on_check);
+        ui.on_open_update_dialog(move || {
+            let Some(u) = weak.upgrade() else { return };
+            if busy_cell.get() {
+                u.set_settings_open(false);
+                u.set_update_open(true);
+                return;
+            }
+            if let Some(rel) = rel_cell.borrow().as_ref() {
+                populate_update_dialog(&u, rel);
+                u.set_settings_open(false);
+                u.set_update_open(true);
+                return;
+            }
+            if u.get_update_checking() {
+                open_flag.set(true);
+                return;
+            }
+            open_flag.set(true);
+            let cfg = cfg_ref.borrow();
+            let _ = updater_ref.cmd_tx.send(UpdateCommand::Check {
+                manual: true,
+                mirror_mode: cfg.update_mirror_mode,
+                mirror_url: cfg.update_mirror_url.clone(),
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let updater_ref = Rc::clone(&updater_handle);
+        let cfg_ref = Rc::clone(&cfg_cell);
+        let rel_cell = Rc::clone(&latest_release);
+        let busy_cell = Rc::clone(&updating_busy);
+        ui.on_start_update_download(move || {
+            let Some(u) = weak.upgrade() else { return };
+            if busy_cell.get() {
+                return;
+            }
+            let Some(rel) = rel_cell.borrow().clone() else {
+                // 检查失败时点击“重试更新”重新触发版本检查
+                let cfg = cfg_ref.borrow();
+                let _ = updater_ref.cmd_tx.send(UpdateCommand::Check {
+                    manual: true,
+                    mirror_mode: cfg.update_mirror_mode,
+                    mirror_url: cfg.update_mirror_url.clone(),
+                });
+                return;
+            };
+            busy_cell.set(true);
+            u.set_update_phase(1);
+            u.set_update_progress(0.0);
+            u.set_update_error(SharedString::from(""));
+            u.set_update_progress_text(SharedString::from("正在准备下载…"));
+            let cfg = cfg_ref.borrow();
+            let _ = updater_ref.cmd_tx.send(UpdateCommand::Download {
+                release: rel,
+                mirror_mode: cfg.update_mirror_mode,
+                mirror_url: cfg.update_mirror_url.clone(),
+            });
+        });
+    }
+    {
+        let updater_ref = Rc::clone(&updater_handle);
+        ui.on_cancel_update_download(move || {
+            updater_ref.cancel_download();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let cfg_ref = Rc::clone(&cfg_cell);
+        let rel_cell = Rc::clone(&latest_release);
+        let tray_for_ign = Rc::clone(&tray_ref);
+        ui.on_ignore_current_update(move || {
+            let Some(u) = weak.upgrade() else { return };
+            if let Some(rel) = rel_cell.borrow().as_ref() {
+                let mut cfg = cfg_ref.borrow_mut();
+                cfg.ignored_version = rel.tag_name.clone();
+                let _ = config::save(&cfg);
+                log(format!("已跳过更新版本：{}", rel.tag_name));
+            }
+            u.set_update_available(false);
+            u.set_update_open(false);
+            if let Some(t) = tray_for_ign.as_ref().as_ref() {
+                t.set_update_state(true, "检查更新");
             }
         });
     }
@@ -864,6 +1048,11 @@ pub fn run() {
     {
         let weak = ui.as_weak();
         let ctx = ctx.clone();
+        let updater_poll = Rc::clone(&updater_handle);
+        let rel_poll = Rc::clone(&latest_release);
+        let busy_poll = Rc::clone(&updating_busy);
+        let open_flag_poll = Rc::clone(&open_dialog_on_check);
+        let restart_poll = Rc::clone(&pending_restart);
         let dark_state = Rc::new(RefCell::new((dark, 0u32)));
         let game_seen_running = Rc::new(Cell::new(false));
         let exit_confirm_ticks = Rc::new(Cell::new(0u32));
@@ -871,6 +1060,230 @@ pub fn run() {
         let gs = Rc::clone(&glass_state);
         poll.start(TimerMode::Repeated, Duration::from_millis(100), move || {
             let Some(u) = weak.upgrade() else { return };
+
+            // 处理后台版本检查 / 在线更新事件
+            while let Ok(ev) = updater_poll.event_rx.try_recv() {
+                match ev {
+                    UpdateEvent::CheckStarted { manual } => {
+                        u.set_update_checking(true);
+                        if manual {
+                            u.set_update_settings_status(SharedString::from("正在检查更新…"));
+                            u.set_update_settings_error(false);
+                        }
+                        if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                            t.set_update_state(false, "正在检查更新...");
+                        }
+                    }
+                    UpdateEvent::UpToDate {
+                        manual,
+                        current,
+                        latest,
+                    } => {
+                        u.set_update_checking(false);
+                        u.set_update_available(false);
+                        *rel_poll.borrow_mut() = None;
+                        {
+                            let mut cfg = ctx.cfg_cell.borrow_mut();
+                            cfg.last_update_check = updater::now_unix_secs();
+                            let _ = config::save(&cfg);
+                        }
+                        if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                            t.set_update_state(true, "检查更新");
+                        }
+                        let msg = format!("当前已是最新版本（{current}）");
+                        log(format!("版本检查完成：已是最新 current={current} latest={latest}"));
+                        if manual {
+                            u.set_update_settings_status(SharedString::from(msg.as_str()));
+                            u.set_update_settings_error(false);
+                            if open_flag_poll.replace(false) {
+                                u.set_update_phase(4);
+                                u.set_update_title(SharedString::from("当前已是最新版本"));
+                                u.set_update_subtitle(SharedString::from(format!(
+                                    "当前版本 {current} · 远端最新 {latest}"
+                                )));
+                                u.set_update_notes(SharedString::from(
+                                    "你正在运行最新版本，无需更新。",
+                                ));
+                                u.set_update_error(SharedString::from(""));
+                                u.set_update_release_url(SharedString::from(
+                                    updater::releases_page_url(),
+                                ));
+                                u.set_settings_open(false);
+                                u.set_update_open(true);
+                            }
+                        }
+                    }
+                    UpdateEvent::UpdateAvailable {
+                        manual,
+                        current,
+                        release,
+                    } => {
+                        u.set_update_checking(false);
+                        let tag_disp = updater::version::format_display(&release.tag_name);
+                        let ignored = {
+                            let mut cfg = ctx.cfg_cell.borrow_mut();
+                            cfg.last_update_check = updater::now_unix_secs();
+                            let _ = config::save(&cfg);
+                            !manual && cfg.ignored_version == release.tag_name
+                        };
+                        *rel_poll.borrow_mut() = Some(release.clone());
+                        log(format!(
+                            "发现新版本：{tag_disp}（当前 {current}，ignored={ignored}）"
+                        ));
+                        if ignored {
+                            u.set_update_available(false);
+                            if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                                t.set_update_state(true, "检查更新");
+                            }
+                        } else {
+                            u.set_update_available(true);
+                            u.set_update_latest_tag(SharedString::from(tag_disp.as_str()));
+                            u.set_update_settings_status(SharedString::from(format!(
+                                "发现新版本 {tag_disp}"
+                            )));
+                            u.set_update_settings_error(false);
+                            if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                                t.set_update_state(true, &format!("发现新版本 {tag_disp}"));
+                            }
+                            if manual || open_flag_poll.get() {
+                                open_flag_poll.set(false);
+                                populate_update_dialog(&u, &release);
+                                u.set_settings_open(false);
+                                u.set_update_open(true);
+                            }
+                        }
+                    }
+                    UpdateEvent::CheckFailed {
+                        manual,
+                        error,
+                        releases_url,
+                    } => {
+                        u.set_update_checking(false);
+                        log(format!("检查更新失败（manual={manual}）：{error}"));
+                        if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                            t.set_update_state(true, "检查更新");
+                        }
+                        if manual {
+                            u.set_update_settings_status(SharedString::from(format!(
+                                "检查失败：{error}"
+                            )));
+                            u.set_update_settings_error(true);
+                            if open_flag_poll.replace(false) {
+                                u.set_update_phase(3);
+                                u.set_update_title(SharedString::from("检查更新失败"));
+                                u.set_update_subtitle(SharedString::from(format!(
+                                    "当前版本 {}",
+                                    updater::version::display_version()
+                                )));
+                                u.set_update_notes(SharedString::from(
+                                    "无法连接到更新服务器，请检查网络连接或在设置中调整「更新加速」后重试。",
+                                ));
+                                u.set_update_error(SharedString::from(error));
+                                u.set_update_release_url(SharedString::from(releases_url));
+                                u.set_settings_open(false);
+                                u.set_update_open(true);
+                            }
+                        }
+                    }
+                    UpdateEvent::DownloadStarted { via_label } => {
+                        busy_poll.set(true);
+                        u.set_update_phase(1);
+                        u.set_update_progress(0.0);
+                        u.set_update_progress_text(SharedString::from(format!(
+                            "正在连接 {via_label}…"
+                        )));
+                        if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                            t.set_update_state(true, "正在下载更新...");
+                        }
+                    }
+                    UpdateEvent::DownloadProgress {
+                        downloaded,
+                        total,
+                        speed_bps,
+                        via_label,
+                    } => {
+                        let frac = total
+                            .filter(|&t| t > 0)
+                            .map(|t| (downloaded as f64 / t as f64).clamp(0.0, 1.0) as f32)
+                            .unwrap_or(0.0);
+                        u.set_update_progress(frac);
+                        let done_s = updater::format_bytes(downloaded);
+                        let speed_s = updater::format_bytes(speed_bps);
+                        let text = if let Some(t) = total.filter(|&t| t > 0) {
+                            let pct = ((downloaded as f64 / t as f64) * 100.0).min(100.0);
+                            format!(
+                                "{done_s} / {}（{pct:.0}%）· {speed_s}/s · {via_label}",
+                                updater::format_bytes(t)
+                            )
+                        } else {
+                            format!("{done_s} · {speed_s}/s · {via_label}")
+                        };
+                        u.set_update_progress_text(SharedString::from(text));
+                    }
+                    UpdateEvent::Verifying => {
+                        u.set_update_phase(2);
+                        u.set_update_progress(1.0);
+                        u.set_update_progress_text(SharedString::from(
+                            "下载完成，正在校验文件完整性并替换程序…",
+                        ));
+                    }
+                    UpdateEvent::ReadyToRestart {
+                        new_exe_path,
+                        old_exe_path,
+                        tag_name,
+                    } => {
+                        log(format!(
+                            "更新包替换完成（{tag_name}），即将退出当前进程并拉起新版本：{new_exe_path:?}"
+                        ));
+                        *restart_poll.borrow_mut() = Some((new_exe_path, old_exe_path));
+                        ctx.cmd_tx.send(Command::Quit).ok();
+                        slint::quit_event_loop().ok();
+                        return;
+                    }
+                    UpdateEvent::DownloadCancelled => {
+                        busy_poll.set(false);
+                        u.set_update_phase(0);
+                        u.set_update_progress(0.0);
+                        u.set_update_progress_text(SharedString::from(""));
+                        if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                            if let Some(rel) = rel_poll.borrow().as_ref() {
+                                t.set_update_state(
+                                    true,
+                                    &format!(
+                                        "发现新版本 {}",
+                                        updater::version::format_display(&rel.tag_name)
+                                    ),
+                                );
+                            } else {
+                                t.set_update_state(true, "检查更新");
+                            }
+                        }
+                    }
+                    UpdateEvent::DownloadFailed {
+                        error,
+                        releases_url,
+                    } => {
+                        busy_poll.set(false);
+                        log(format!("下载/校验更新失败：{error}"));
+                        u.set_update_phase(3);
+                        u.set_update_error(SharedString::from(error));
+                        u.set_update_release_url(SharedString::from(releases_url));
+                        if let Some(t) = ctx.tray_ref.as_ref().as_ref() {
+                            if let Some(rel) = rel_poll.borrow().as_ref() {
+                                t.set_update_state(
+                                    true,
+                                    &format!(
+                                        "发现新版本 {}",
+                                        updater::version::format_display(&rel.tag_name)
+                                    ),
+                                );
+                            } else {
+                                t.set_update_state(true, "检查更新");
+                            }
+                        }
+                    }
+                }
+            }
 
             // 启动游戏结果（自动 / 主界面 / 托盘共用）
             while let Ok((source, res)) = launch_rx.try_recv() {
@@ -996,7 +1409,12 @@ pub fn run() {
             if u.get_state() != 0 {
                 game_seen_running.set(true);
                 exit_confirm_ticks.set(0);
-            } else if auto_exit_on && !ctx.launching.get() && !u.get_settings_open() {
+            } else if auto_exit_on
+                && !ctx.launching.get()
+                && !u.get_settings_open()
+                && !u.get_update_open()
+                && !busy_poll.get()
+            {
                 if p_tick.is_multiple_of(5) {
                     if engine::process::is_game_exe_running() {
                         game_seen_running.set(true);
@@ -1044,6 +1462,25 @@ pub fn run() {
                         resume_animation(&ctx.anim_pulse, &ctx.anim_glow);
                     } else if ev.id == t.launch_id {
                         trigger_launch_game(LaunchSource::Tray, &u, &ctx);
+                    } else if ev.id == t.update_id {
+                        show_window(&u, &ctx);
+                        resume_animation(&ctx.anim_pulse, &ctx.anim_glow);
+                        if busy_poll.get() {
+                            u.set_settings_open(false);
+                            u.set_update_open(true);
+                        } else if let Some(rel) = rel_poll.borrow().as_ref() {
+                            populate_update_dialog(&u, rel);
+                            u.set_settings_open(false);
+                            u.set_update_open(true);
+                        } else if !u.get_update_checking() {
+                            open_flag_poll.set(true);
+                            let cfg = ctx.cfg_cell.borrow();
+                            let _ = updater_poll.cmd_tx.send(UpdateCommand::Check {
+                                manual: true,
+                                mirror_mode: cfg.update_mirror_mode,
+                                mirror_url: cfg.update_mirror_url.clone(),
+                            });
+                        }
                     } else if ev.id == t.quit_id {
                         ctx.cmd_tx.send(Command::Quit).ok();
                         slint::quit_event_loop().ok();
@@ -1267,9 +1704,42 @@ pub fn run() {
     if slider_save_dirty.get() {
         let _ = config::save(&cfg_cell.borrow());
     }
+    updater_handle.cancel_download();
+    let _ = updater_handle.cmd_tx.send(UpdateCommand::Shutdown);
     cmd_tx.send(Command::Quit).ok();
     let _ = engine_handle.join();
     drop(tray_ref);
+
+    // 若本次退出由在线更新触发：先释放单实例互斥锁，再无缝拉起新版本（自动继承管理员权限，无二次 UAC）
+    if let Some((new_exe, old_exe)) = pending_restart.borrow_mut().take() {
+        ctx.instance_guard.release();
+        if let Err(err) = updater::replace::spawn_updated_exe(&new_exe, &old_exe) {
+            log(format!("自动拉起新版本失败：{err}"));
+        }
+    }
+}
+
+fn populate_update_dialog(u: &AppWindow, rel: &ReleaseInfo) {
+    let tag_disp = updater::version::format_display(&rel.tag_name);
+    let cur_disp = updater::version::display_version();
+    u.set_update_phase(0);
+    u.set_update_title(SharedString::from(format!("发现新版本 {tag_disp}")));
+
+    let mut meta = vec![format!("当前 {cur_disp}")];
+    if let Some(sz) = rel.asset_size {
+        meta.push(format!("安装包 {}", updater::format_bytes(sz)));
+    }
+    if rel.expected_sha256.is_some() {
+        meta.push("含 SHA-256 校验".to_string());
+    } else if rel.from_fallback {
+        meta.push("降级通道（仅 PE 校验）".to_string());
+    }
+    u.set_update_subtitle(SharedString::from(meta.join(" · ")));
+    u.set_update_notes(SharedString::from(rel.body.trim()));
+    u.set_update_progress(0.0);
+    u.set_update_progress_text(SharedString::from(""));
+    u.set_update_error(SharedString::from(""));
+    u.set_update_release_url(SharedString::from(rel.html_url.as_str()));
 }
 
 fn save_target_fps(cfg_cell: &Rc<RefCell<Config>>, fps: u32) {
@@ -1288,10 +1758,16 @@ fn open_settings_panel(
     tip_override: Option<(&str, bool)>,
 ) {
     let cfg = cfg_cell.borrow();
+    u.set_update_open(false);
     u.set_auto_start(cfg.auto_start);
     u.set_auto_minimize(cfg.auto_minimize);
     u.set_minimize_on_launch(cfg.minimize_on_launch);
     u.set_auto_exit(cfg.auto_exit);
+    u.set_auto_check_update(cfg.auto_check_update);
+    u.set_update_mirror_mode(cfg.update_mirror_mode.to_index());
+    u.set_update_mirror_url(SharedString::from(cfg.update_mirror_url.as_str()));
+    u.set_update_settings_status(SharedString::from(""));
+    u.set_update_settings_error(false);
     if let Some((msg, is_err)) = tip_override {
         u.set_game_path(SharedString::from(cfg.game_path.as_str()));
         u.set_settings_tip(SharedString::from(msg));

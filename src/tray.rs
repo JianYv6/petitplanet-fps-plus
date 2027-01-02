@@ -9,10 +9,14 @@ pub struct TrayHandle {
     icon: TrayIcon,
     pub show_id: muda::MenuId,
     pub launch_id: muda::MenuId,
+    pub update_id: muda::MenuId,
     pub quit_id: muda::MenuId,
     launch_item: MenuItem,
+    update_item: MenuItem,
     last_launch_enabled: Cell<bool>,
     last_launch_label: RefCell<String>,
+    last_update_enabled: Cell<bool>,
+    last_update_label: RefCell<String>,
     last_tooltip: RefCell<String>,
 }
 
@@ -35,6 +39,19 @@ impl TrayHandle {
         if changed_label {
             self.launch_item.set_text(label);
             *self.last_launch_label.borrow_mut() = label.to_string();
+        }
+    }
+
+    pub fn set_update_state(&self, enabled: bool, label: &str) {
+        let changed_enabled = self.last_update_enabled.get() != enabled;
+        let changed_label = self.last_update_label.borrow().as_str() != label;
+        if changed_enabled {
+            self.update_item.set_enabled(enabled);
+            self.last_update_enabled.set(enabled);
+        }
+        if changed_label {
+            self.update_item.set_text(label);
+            *self.last_update_label.borrow_mut() = label.to_string();
         }
     }
 }
@@ -60,16 +77,20 @@ pub fn create() -> Option<TrayHandle> {
     let show = MenuItem::new("显示主界面", true, None);
     let launch_label = "启动游戏";
     let launch = MenuItem::new(launch_label, true, None);
+    let update_label = "检查更新";
+    let update = MenuItem::new(update_label, true, None);
     let quit = MenuItem::new("退出", true, None);
     let _ = menu.append_items(&[
         &show,
         &launch,
+        &update,
         &PredefinedMenuItem::separator(),
         &quit,
     ]);
 
     let show_id = show.id().clone();
     let launch_id = launch.id().clone();
+    let update_id = update.id().clone();
     let quit_id = quit.id().clone();
 
     let tray_icon = TrayIconBuilder::new()
@@ -83,10 +104,14 @@ pub fn create() -> Option<TrayHandle> {
         icon: tray_icon,
         show_id,
         launch_id,
+        update_id,
         quit_id,
         launch_item: launch,
+        update_item: update,
         last_launch_enabled: Cell::new(true),
         last_launch_label: RefCell::new(launch_label.to_string()),
+        last_update_enabled: Cell::new(true),
+        last_update_label: RefCell::new(update_label.to_string()),
         last_tooltip: RefCell::new("PetitPlanet FPS+".to_string()),
     })
 }
