@@ -1,8 +1,25 @@
 use std::path::PathBuf;
 
 fn parse_pkg_version_quad() -> (u16, u16, u16, u16) {
-    let raw = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.0".into());
-    let core = raw.split(['-', '+']).next().unwrap_or("0.5.0");
+    let raw = std::env::var("APP_VERSION_TAG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.0".into()));
+    let trimmed = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let mut core_end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' {
+            core_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let core = trimmed[..core_end].trim_end_matches('.');
     let mut parts = core.split('.');
     let major = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(5);
