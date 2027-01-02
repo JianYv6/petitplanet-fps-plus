@@ -42,6 +42,7 @@ features = [
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_System_LibraryLoader",
+    "Win32_Networking_WinHttp",
 ]
 
 # 模板 borderless.rs 使用 windows crate（与 windows-sys 是两个独立库）

@@ -11,6 +11,52 @@ const CONFIG_FILE_NAME: &str = "config.ini";
 #[cfg(target_os = "windows")]
 const LEGACY_CONFIG_FILE_NAME: &str = "PetitPlanetFPS+.ini";
 
+/// 在线更新下载加速模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateMirrorMode {
+    /// 优先直连 GitHub（遵循系统代理），连接失败或超时后自动回退到内置镜像加速。
+    Auto,
+    /// 仅直连 GitHub（遵循系统代理），不尝试内置镜像。
+    Direct,
+    /// 使用用户自定义的加速地址前缀/模板。
+    Custom,
+}
+
+impl UpdateMirrorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "direct" => Some(Self::Direct),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::Auto => 0,
+            Self::Direct => 1,
+            Self::Custom => 2,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Direct,
+            2 => Self::Custom,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// 软件持久化配置。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -26,6 +72,16 @@ pub struct Config {
     pub auto_exit: bool,
     /// 目标帧率上限（默认 120）。
     pub target_fps: u32,
+    /// 启动时是否自动静默检查软件更新（默认开启）。
+    pub auto_check_update: bool,
+    /// 用户选择“跳过此版本”的版本号标签（仅屏蔽静默提示，手动检查仍会展示）。
+    pub ignored_version: String,
+    /// 更新下载加速模式（默认自动：直连优先，失败切内置镜像）。
+    pub update_mirror_mode: UpdateMirrorMode,
+    /// 自定义加速地址前缀或模板（如 `https://ghfast.top/` 或 `https://mirror.example.com/?url={url}`）。
+    pub update_mirror_url: String,
+    /// 上次自动检查更新的 Unix 时间戳（秒），用于节流避免触发 GitHub 限流。
+    pub last_update_check: u64,
 }
 
 impl Default for Config {
@@ -37,6 +93,11 @@ impl Default for Config {
             minimize_on_launch: false,
             auto_exit: false,
             target_fps: 120,
+            auto_check_update: true,
+            ignored_version: String::new(),
+            update_mirror_mode: UpdateMirrorMode::Auto,
+            update_mirror_url: String::new(),
+            last_update_check: 0,
         }
     }
 }
@@ -163,6 +224,23 @@ pub fn parse(text: &str) -> Config {
                     cfg.target_fps = fps.clamp(FPS_MIN, FPS_MAX);
                 }
             }
+            "auto_check_update" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.auto_check_update = b;
+                }
+            }
+            "ignored_version" => cfg.ignored_version = val.to_string(),
+            "update_mirror_mode" => {
+                if let Some(mode) = UpdateMirrorMode::from_str(val) {
+                    cfg.update_mirror_mode = mode;
+                }
+            }
+            "update_mirror_url" => cfg.update_mirror_url = val.to_string(),
+            "last_update_check" => {
+                if let Ok(ts) = val.parse::<u64>() {
+                    cfg.last_update_check = ts;
+                }
+            }
             _ => {}
         }
     }
@@ -178,13 +256,23 @@ auto_start={}\r\n\
 auto_minimize={}\r\n\
 minimize_on_launch={}\r\n\
 auto_exit={}\r\n\
-target_fps={}\r\n",
+target_fps={}\r\n\
+auto_check_update={}\r\n\
+ignored_version={}\r\n\
+update_mirror_mode={}\r\n\
+update_mirror_url={}\r\n\
+last_update_check={}\r\n",
         cfg.game_path.trim(),
         cfg.auto_start,
         cfg.auto_minimize,
         cfg.minimize_on_launch,
         cfg.auto_exit,
         target,
+        cfg.auto_check_update,
+        cfg.ignored_version.trim(),
+        cfg.update_mirror_mode.as_str(),
+        cfg.update_mirror_url.trim(),
+        cfg.last_update_check,
     )
 }
 
@@ -209,6 +297,11 @@ mod tests {
         assert!(!cfg.auto_exit);
         assert_eq!(cfg.game_path, "");
         assert_eq!(cfg.target_fps, 120);
+        assert!(cfg.auto_check_update);
+        assert_eq!(cfg.ignored_version, "");
+        assert_eq!(cfg.update_mirror_mode, UpdateMirrorMode::Auto);
+        assert_eq!(cfg.update_mirror_url, "");
+        assert_eq!(cfg.last_update_check, 0);
     }
 
     #[test]
@@ -220,6 +313,11 @@ mod tests {
             minimize_on_launch: true,
             auto_exit: true,
             target_fps: 165,
+            auto_check_update: false,
+            ignored_version: "v0.6.0".to_string(),
+            update_mirror_mode: UpdateMirrorMode::Custom,
+            update_mirror_url: "https://mirror.example.com/".to_string(),
+            last_update_check: 1_760_000_000,
         };
         let text = serialize(&original);
         let parsed = parse(&text);
@@ -324,6 +422,7 @@ unknown_key = foo
             minimize_on_launch: true,
             auto_exit: true,
             target_fps: 144,
+            ..Config::default()
         };
         save_to_path(&legacy, &legacy_cfg).expect("write legacy config");
 
